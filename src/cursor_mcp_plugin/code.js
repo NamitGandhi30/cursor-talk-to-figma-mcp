@@ -262,6 +262,38 @@ async function handleCommand(command, params) {
       return await createSection(params);
     case "set_parent":
       return await setParent(params);
+    case "set_reactions":
+      return await setReactions(params);
+    case "set_flow_starting_points":
+      return await setFlowStartingPoints(params);
+    case "create_component":
+      return await createComponent(params);
+    case "create_component_set":
+      return await createComponentSet(params);
+    case "add_component_property":
+      return await addComponentProperty(params);
+    case "bind_component_property":
+      return await bindComponentProperty(params);
+    case "get_component_properties":
+      return await getComponentProperties(params);
+    case "set_instance_properties":
+      return await setInstanceProperties(params);
+    case "get_variables":
+      return await getVariables(params);
+    case "create_variable_collection":
+      return await createVariableCollection(params);
+    case "add_variable_mode":
+      return await addVariableMode(params);
+    case "create_variable":
+      return await createVariable(params);
+    case "set_variable_value":
+      return await setVariableValue(params);
+    case "delete_variable":
+      return await deleteVariable(params);
+    case "bind_variable":
+      return await bindVariable(params);
+    case "set_variable_mode":
+      return await setVariableMode(params);
     default:
       throw new Error(`Unknown command: ${command}`);
   }
@@ -1257,6 +1289,672 @@ async function setParent(params) {
     x: "x" in node ? node.x : undefined,
     y: "y" in node ? node.y : undefined,
     index: parentNode.children.indexOf(node),
+  };
+}
+
+// ============================================================================
+// Prototyping, components and variables
+// ============================================================================
+
+async function requireNode(nodeId, label = "Node") {
+  if (!nodeId) {
+    throw new Error("Missing nodeId parameter");
+  }
+  const node = await figma.getNodeByIdAsync(nodeId);
+  if (!node) {
+    throw new Error(`${label} not found with ID: ${nodeId}`);
+  }
+  return node;
+}
+
+// Accepts "#RGB", "#RRGGBB", "#RRGGBBAA" or {r,g,b,a?} with 0-1 channels.
+function parseColorInput(color) {
+  if (typeof color === "string") {
+    let hex = color.trim().replace(/^#/, "");
+    if (hex.length === 3 || hex.length === 4) {
+      hex = hex
+        .split("")
+        .map((c) => c + c)
+        .join("");
+    }
+    if (!/^[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(hex)) {
+      throw new Error(`Invalid hex color: ${color}`);
+    }
+    return {
+      r: parseInt(hex.slice(0, 2), 16) / 255,
+      g: parseInt(hex.slice(2, 4), 16) / 255,
+      b: parseInt(hex.slice(4, 6), 16) / 255,
+      a: hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1,
+    };
+  }
+  if (
+    color &&
+    typeof color === "object" &&
+    typeof color.r === "number" &&
+    typeof color.g === "number" &&
+    typeof color.b === "number"
+  ) {
+    return {
+      r: color.r,
+      g: color.g,
+      b: color.b,
+      a: typeof color.a === "number" ? color.a : 1,
+    };
+  }
+  throw new Error(
+    "Invalid color: expected a hex string or {r,g,b,a} with 0-1 channels"
+  );
+}
+
+// ---- Prototyping ----------------------------------------------------------
+
+const DIRECTIONAL_TRANSITIONS = [
+  "MOVE_IN",
+  "MOVE_OUT",
+  "PUSH",
+  "SLIDE_IN",
+  "SLIDE_OUT",
+];
+
+function buildTransition(transition) {
+  if (!transition) return null;
+  const built = {
+    type: transition.type,
+    easing: { type: transition.easing || "EASE_OUT" },
+    duration: transition.duration !== undefined ? transition.duration : 0.3,
+  };
+  if (DIRECTIONAL_TRANSITIONS.includes(transition.type)) {
+    built.direction = transition.direction || "LEFT";
+    built.matchLayers = !!transition.matchLayers;
+  }
+  return built;
+}
+
+function buildTrigger(trigger) {
+  if (!trigger || !trigger.type) {
+    throw new Error("Each reaction needs a trigger with a type");
+  }
+  const built = Object.assign({}, trigger);
+  switch (trigger.type) {
+    case "AFTER_TIMEOUT":
+      if (typeof trigger.timeout !== "number") {
+        throw new Error("AFTER_TIMEOUT trigger requires a numeric timeout");
+      }
+      break;
+    case "MOUSE_ENTER":
+    case "MOUSE_LEAVE":
+    case "MOUSE_UP":
+    case "MOUSE_DOWN":
+      if (typeof built.delay !== "number") built.delay = 0;
+      break;
+    case "ON_KEY_DOWN":
+      if (!trigger.device || !Array.isArray(trigger.keyCodes)) {
+        throw new Error("ON_KEY_DOWN trigger requires device and keyCodes");
+      }
+      break;
+  }
+  return built;
+}
+
+async function buildAction(action) {
+  if (!action || !action.type) {
+    throw new Error("Each action needs a type");
+  }
+  if (action.type !== "NODE") {
+    // BACK, CLOSE, URL, UPDATE_MEDIA_RUNTIME, SET_VARIABLE, ... pass through.
+    if (action.type === "URL" && !action.url) {
+      throw new Error("URL action requires a url");
+    }
+    return Object.assign({}, action);
+  }
+
+  const navigation = action.navigation || "NAVIGATE";
+  if (!action.destinationId) {
+    throw new Error(`NODE action (${navigation}) requires destinationId`);
+  }
+  const destination = await figma.getNodeByIdAsync(action.destinationId);
+  if (!destination) {
+    throw new Error(`Destination node not found: ${action.destinationId}`);
+  }
+
+  const built = {
+    type: "NODE",
+    destinationId: action.destinationId,
+    navigation: navigation,
+    transition: buildTransition(action.transition),
+    preserveScrollPosition: !!action.preserveScrollPosition,
+  };
+  if (action.overlayRelativePosition) {
+    built.overlayRelativePosition = action.overlayRelativePosition;
+  }
+  if (action.resetVideoPosition !== undefined) {
+    built.resetVideoPosition = action.resetVideoPosition;
+  }
+  if (action.resetScrollPosition !== undefined) {
+    built.resetScrollPosition = action.resetScrollPosition;
+  }
+  if (action.resetInteractiveComponents !== undefined) {
+    built.resetInteractiveComponents = action.resetInteractiveComponents;
+  }
+  return built;
+}
+
+async function setReactions(params) {
+  const { nodeId, reactions, mode = "replace" } = params || {};
+  const node = await requireNode(nodeId);
+
+  if (!Array.isArray(reactions)) {
+    throw new Error("Missing or invalid reactions parameter (expected array)");
+  }
+  if (!("reactions" in node)) {
+    throw new Error(`Node type ${node.type} does not support reactions`);
+  }
+
+  const built = [];
+  for (const reaction of reactions) {
+    const actions = Array.isArray(reaction.actions)
+      ? reaction.actions
+      : reaction.action
+      ? [reaction.action]
+      : [];
+    if (actions.length === 0) {
+      throw new Error("Each reaction needs at least one action");
+    }
+    const builtActions = [];
+    for (const action of actions) {
+      builtActions.push(await buildAction(action));
+    }
+    built.push({
+      trigger: buildTrigger(reaction.trigger),
+      actions: builtActions,
+    });
+  }
+
+  const next = mode === "append" ? [...node.reactions, ...built] : built;
+  await node.setReactionsAsync(next);
+
+  return {
+    id: node.id,
+    name: node.name,
+    mode: mode,
+    reactionCount: next.length,
+  };
+}
+
+async function setFlowStartingPoints(params) {
+  const { points, pageId } = params || {};
+  if (!Array.isArray(points)) {
+    throw new Error("Missing or invalid points parameter (expected array)");
+  }
+  const page = pageId ? await requireNode(pageId, "Page") : figma.currentPage;
+  if (page.type !== "PAGE") {
+    throw new Error(`Node ${page.id} is not a page`);
+  }
+  await page.loadAsync();
+  for (const point of points) {
+    const frame = await requireNode(point.nodeId, "Flow starting frame");
+    if (frame.type !== "FRAME") {
+      throw new Error(`Flow starting point ${frame.id} must be a top-level frame`);
+    }
+  }
+  page.flowStartingPoints = points.map((p) => ({
+    nodeId: p.nodeId,
+    name: p.name,
+  }));
+  return { pageId: page.id, flowStartingPoints: page.flowStartingPoints };
+}
+
+// ---- Components -----------------------------------------------------------
+
+async function createComponent(params) {
+  const {
+    fromNodeId,
+    x = 0,
+    y = 0,
+    width = 100,
+    height = 100,
+    name,
+    parentId,
+  } = params || {};
+
+  let component;
+  if (fromNodeId) {
+    const source = await requireNode(fromNodeId, "Source node");
+    try {
+      component = figma.createComponentFromNode(source);
+    } catch (error) {
+      throw new Error(`Cannot convert node to component: ${error.message}`);
+    }
+  } else {
+    component = figma.createComponent();
+    if (parentId) {
+      const parent = await requireNode(parentId, "Parent node");
+      if (!("appendChild" in parent)) {
+        throw new Error(`Parent node does not support children: ${parentId}`);
+      }
+      parent.appendChild(component);
+    }
+    component.x = x;
+    component.y = y;
+    component.resize(width, height);
+  }
+  if (name) component.name = name;
+
+  return {
+    id: component.id,
+    name: component.name,
+    key: component.key,
+    x: component.x,
+    y: component.y,
+    width: component.width,
+    height: component.height,
+  };
+}
+
+async function createComponentSet(params) {
+  const { components, name, parentId } = params || {};
+  if (!Array.isArray(components) || components.length === 0) {
+    throw new Error("components must be a non-empty array");
+  }
+
+  const nodes = [];
+  for (const entry of components) {
+    const node = await requireNode(entry.id, "Component");
+    if (node.type !== "COMPONENT") {
+      throw new Error(`Node ${node.id} is a ${node.type}, expected COMPONENT`);
+    }
+    if (entry.variantProperties && Object.keys(entry.variantProperties).length) {
+      node.name = Object.entries(entry.variantProperties)
+        .map(([key, value]) => `${key}=${value}`)
+        .join(", ");
+    }
+    nodes.push(node);
+  }
+
+  const parent = parentId
+    ? await requireNode(parentId, "Parent node")
+    : nodes[0].parent;
+  const componentSet = figma.combineAsVariants(nodes, parent);
+  if (name) componentSet.name = name;
+
+  return {
+    id: componentSet.id,
+    name: componentSet.name,
+    variantGroupProperties: componentSet.variantGroupProperties,
+    variants: componentSet.children.map((c) => ({ id: c.id, name: c.name })),
+  };
+}
+
+async function addComponentProperty(params) {
+  const { nodeId, name, type, defaultValue, preferredValues } = params || {};
+  const node = await requireNode(nodeId);
+  if (node.type !== "COMPONENT" && node.type !== "COMPONENT_SET") {
+    throw new Error(`Node ${node.id} must be a component or component set`);
+  }
+  if (type === "VARIANT") {
+    throw new Error(
+      "VARIANT properties come from variant names; use create_component_set with variantProperties"
+    );
+  }
+  if (!name || !type) {
+    throw new Error("Missing name or type parameter");
+  }
+  const options = preferredValues ? { preferredValues } : undefined;
+  const propertyKey = node.addComponentProperty(
+    name,
+    type,
+    defaultValue,
+    options
+  );
+  return {
+    id: node.id,
+    propertyKey: propertyKey,
+    definitions: node.componentPropertyDefinitions,
+  };
+}
+
+async function bindComponentProperty(params) {
+  const { nodeId, visible, characters, mainComponent } = params || {};
+  const node = await requireNode(nodeId);
+  const refs = Object.assign({}, node.componentPropertyReferences || {});
+  const updates = { visible, characters, mainComponent };
+  for (const [field, value] of Object.entries(updates)) {
+    if (value === undefined) continue;
+    if (value === null) delete refs[field];
+    else refs[field] = value;
+  }
+  node.componentPropertyReferences = refs;
+  return {
+    id: node.id,
+    name: node.name,
+    componentPropertyReferences: node.componentPropertyReferences,
+  };
+}
+
+async function getComponentProperties(params) {
+  const node = await requireNode(params && params.nodeId);
+  if (node.type === "COMPONENT_SET") {
+    return {
+      id: node.id,
+      type: node.type,
+      definitions: node.componentPropertyDefinitions,
+      variantGroupProperties: node.variantGroupProperties,
+      variants: node.children.map((c) => ({ id: c.id, name: c.name })),
+    };
+  }
+  if (node.type === "COMPONENT") {
+    if (node.parent && node.parent.type === "COMPONENT_SET") {
+      return {
+        id: node.id,
+        type: node.type,
+        variantProperties: node.variantProperties,
+        componentSetId: node.parent.id,
+      };
+    }
+    return {
+      id: node.id,
+      type: node.type,
+      definitions: node.componentPropertyDefinitions,
+    };
+  }
+  if (node.type === "INSTANCE") {
+    const main = await node.getMainComponentAsync();
+    return {
+      id: node.id,
+      type: node.type,
+      mainComponentId: main ? main.id : null,
+      properties: node.componentProperties,
+    };
+  }
+  throw new Error(`Node type ${node.type} has no component properties`);
+}
+
+async function setInstanceProperties(params) {
+  const { nodeId, properties } = params || {};
+  const node = await requireNode(nodeId);
+  if (node.type !== "INSTANCE") {
+    throw new Error(`Node ${node.id} is a ${node.type}, expected INSTANCE`);
+  }
+  if (!properties || typeof properties !== "object") {
+    throw new Error("Missing properties parameter");
+  }
+
+  // Allow short names ("Label") for keys like "Label#12:0".
+  const existingKeys = Object.keys(node.componentProperties);
+  const resolved = {};
+  for (const [key, value] of Object.entries(properties)) {
+    const match =
+      existingKeys.find((k) => k === key) ||
+      existingKeys.find((k) => k.split("#")[0] === key);
+    if (!match) {
+      throw new Error(
+        `Unknown property "${key}". Available: ${existingKeys.join(", ")}`
+      );
+    }
+    resolved[match] = value;
+  }
+  node.setProperties(resolved);
+
+  return { id: node.id, properties: node.componentProperties };
+}
+
+// ---- Variables ------------------------------------------------------------
+
+function serializeVariable(variable) {
+  return {
+    id: variable.id,
+    name: variable.name,
+    resolvedType: variable.resolvedType,
+    variableCollectionId: variable.variableCollectionId,
+    description: variable.description,
+    scopes: variable.scopes,
+    valuesByMode: variable.valuesByMode,
+  };
+}
+
+async function requireCollection(collectionId) {
+  if (!collectionId) {
+    throw new Error("Missing collectionId parameter");
+  }
+  const collection = await figma.variables.getVariableCollectionByIdAsync(
+    collectionId
+  );
+  if (!collection) {
+    throw new Error(`Variable collection not found with ID: ${collectionId}`);
+  }
+  return collection;
+}
+
+async function requireVariable(variableId) {
+  if (!variableId) {
+    throw new Error("Missing variableId parameter");
+  }
+  const variable = await figma.variables.getVariableByIdAsync(variableId);
+  if (!variable) {
+    throw new Error(`Variable not found with ID: ${variableId}`);
+  }
+  return variable;
+}
+
+// modeRef may be a mode ID or a mode name.
+function resolveModeId(collection, modeRef) {
+  const mode = collection.modes.find(
+    (m) => m.modeId === modeRef || m.name === modeRef
+  );
+  if (!mode) {
+    throw new Error(
+      `Mode "${modeRef}" not found in collection "${collection.name}". Available: ${collection.modes
+        .map((m) => `${m.name} (${m.modeId})`)
+        .join(", ")}`
+    );
+  }
+  return mode.modeId;
+}
+
+function parseVariableValue(resolvedType, raw) {
+  if (raw && typeof raw === "object" && typeof raw.alias === "string") {
+    return { type: "VARIABLE_ALIAS", id: raw.alias };
+  }
+  switch (resolvedType) {
+    case "COLOR":
+      return parseColorInput(raw);
+    case "FLOAT":
+      if (typeof raw !== "number" || isNaN(raw)) {
+        throw new Error(`FLOAT variable requires a number, got: ${raw}`);
+      }
+      return raw;
+    case "STRING":
+      return String(raw);
+    case "BOOLEAN":
+      if (typeof raw !== "boolean") {
+        throw new Error(`BOOLEAN variable requires true/false, got: ${raw}`);
+      }
+      return raw;
+    default:
+      throw new Error(`Unsupported variable type: ${resolvedType}`);
+  }
+}
+
+async function getVariables(params) {
+  const { collectionId, resolvedType } = params || {};
+  let collections = await figma.variables.getLocalVariableCollectionsAsync();
+  if (collectionId) {
+    collections = collections.filter((c) => c.id === collectionId);
+  }
+  const result = [];
+  for (const collection of collections) {
+    const variables = [];
+    for (const id of collection.variableIds) {
+      const variable = await figma.variables.getVariableByIdAsync(id);
+      if (!variable) continue;
+      if (resolvedType && variable.resolvedType !== resolvedType) continue;
+      variables.push(serializeVariable(variable));
+    }
+    result.push({
+      id: collection.id,
+      name: collection.name,
+      modes: collection.modes,
+      defaultModeId: collection.defaultModeId,
+      variables: variables,
+    });
+  }
+  return { collections: result };
+}
+
+async function createVariableCollection(params) {
+  const { name, modes } = params || {};
+  if (!name) {
+    throw new Error("Missing name parameter");
+  }
+  const collection = figma.variables.createVariableCollection(name);
+  if (Array.isArray(modes) && modes.length > 0) {
+    collection.renameMode(collection.modes[0].modeId, modes[0]);
+    for (const modeName of modes.slice(1)) {
+      collection.addMode(modeName);
+    }
+  }
+  return {
+    id: collection.id,
+    name: collection.name,
+    modes: collection.modes,
+    defaultModeId: collection.defaultModeId,
+  };
+}
+
+async function addVariableMode(params) {
+  const { collectionId, name } = params || {};
+  if (!name) {
+    throw new Error("Missing name parameter");
+  }
+  const collection = await requireCollection(collectionId);
+  const modeId = collection.addMode(name);
+  return { collectionId: collection.id, modeId: modeId, modes: collection.modes };
+}
+
+async function createVariable(params) {
+  const {
+    collectionId,
+    name,
+    resolvedType,
+    value,
+    values,
+    description,
+    scopes,
+  } = params || {};
+  if (!name || !resolvedType) {
+    throw new Error("Missing name or resolvedType parameter");
+  }
+  const collection = await requireCollection(collectionId);
+  const variable = figma.variables.createVariable(
+    name,
+    collection,
+    resolvedType
+  );
+
+  try {
+    const modeValues = Object.assign({}, values);
+    if (value !== undefined) {
+      modeValues[collection.defaultModeId] = value;
+    }
+    for (const [modeRef, raw] of Object.entries(modeValues)) {
+      variable.setValueForMode(
+        resolveModeId(collection, modeRef),
+        parseVariableValue(resolvedType, raw)
+      );
+    }
+    if (description) variable.description = description;
+    if (Array.isArray(scopes)) variable.scopes = scopes;
+  } catch (error) {
+    variable.remove(); // do not leave a half-configured variable behind
+    throw error;
+  }
+  return serializeVariable(variable);
+}
+
+async function setVariableValue(params) {
+  const { variableId, mode, value } = params || {};
+  const variable = await requireVariable(variableId);
+  const collection = await requireCollection(variable.variableCollectionId);
+  const modeId = mode ? resolveModeId(collection, mode) : collection.defaultModeId;
+  variable.setValueForMode(
+    modeId,
+    parseVariableValue(variable.resolvedType, value)
+  );
+  return serializeVariable(variable);
+}
+
+async function deleteVariable(params) {
+  const { variableId, collectionId } = params || {};
+  if ((variableId && collectionId) || (!variableId && !collectionId)) {
+    throw new Error("Provide exactly one of variableId or collectionId");
+  }
+  if (variableId) {
+    const variable = await requireVariable(variableId);
+    const name = variable.name;
+    variable.remove();
+    return { deleted: "variable", id: variableId, name: name };
+  }
+  const collection = await requireCollection(collectionId);
+  const name = collection.name;
+  collection.remove();
+  return { deleted: "collection", id: collectionId, name: name };
+}
+
+async function bindVariable(params) {
+  const { nodeId, field, variableId, index = 0 } = params || {};
+  if (!field) {
+    throw new Error("Missing field parameter");
+  }
+  const node = await requireNode(nodeId);
+  const variable = variableId ? await requireVariable(variableId) : null;
+
+  if (field === "fills" || field === "strokes") {
+    const paints = node[field];
+    if (!Array.isArray(paints) || !paints[index]) {
+      throw new Error(`Node has no ${field}[${index}] paint to bind`);
+    }
+    if (paints[index].type !== "SOLID") {
+      throw new Error(`Only SOLID paints can be bound to a COLOR variable`);
+    }
+    const next = [...paints];
+    if (variable) {
+      next[index] = figma.variables.setBoundVariableForPaint(
+        paints[index],
+        "color",
+        variable
+      );
+    } else {
+      const unbound = Object.assign({}, paints[index]);
+      delete unbound.boundVariables;
+      next[index] = unbound;
+    }
+    node[field] = next;
+  } else {
+    node.setBoundVariable(field, variable);
+  }
+
+  return {
+    id: node.id,
+    name: node.name,
+    field: field,
+    variableId: variable ? variable.id : null,
+  };
+}
+
+async function setVariableMode(params) {
+  const { nodeId, collectionId, mode } = params || {};
+  const node = await requireNode(nodeId);
+  const collection = await requireCollection(collectionId);
+  if (!("setExplicitVariableModeForCollection" in node)) {
+    throw new Error(`Node type ${node.type} cannot hold an explicit variable mode`);
+  }
+  const modeId = resolveModeId(collection, mode);
+  node.setExplicitVariableModeForCollection(collection, modeId);
+  return {
+    id: node.id,
+    name: node.name,
+    collectionId: collection.id,
+    modeId: modeId,
   };
 }
 

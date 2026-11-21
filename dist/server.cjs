@@ -28,6 +28,7 @@ var import_stdio = require("@modelcontextprotocol/sdk/server/stdio.js");
 var import_zod = require("zod");
 var import_ws = __toESM(require("ws"), 1);
 var import_uuid = require("uuid");
+var import_promises = require("fs/promises");
 var logger = {
   info: (message) => process.stderr.write(`[INFO] ${message}
 `),
@@ -428,9 +429,10 @@ server.tool(
       a: import_zod.z.number().min(0).max(1).optional().describe("Alpha component (0-1)")
     }).optional().describe("Font color in RGBA format"),
     name: import_zod.z.string().optional().describe("Semantic layer name for the text node"),
-    parentId: import_zod.z.string().optional().describe("Optional parent node ID to append the text to")
+    parentId: import_zod.z.string().optional().describe("Optional parent node ID to append the text to"),
+    fontFamily: import_zod.z.string().optional().describe("Font family (default: Inter), e.g. 'Geist', 'Bricolage Grotesque', 'Geist Mono'")
   },
-  async ({ x, y, text, fontSize, fontWeight, fontColor, name, parentId }) => {
+  async ({ x, y, text, fontSize, fontWeight, fontColor, name, parentId, fontFamily }) => {
     try {
       const result = await sendCommandToFigma("create_text", {
         x,
@@ -440,7 +442,8 @@ server.tool(
         fontWeight: fontWeight || 400,
         fontColor: fontColor || { r: 0, g: 0, b: 0, a: 1 },
         name: name || "Text",
-        parentId
+        parentId,
+        fontFamily: fontFamily || "Inter"
       });
       const typedResult = result;
       return {
@@ -477,14 +480,14 @@ server.tool(
     try {
       const result = await sendCommandToFigma("set_fill_color", {
         nodeId,
-        color: { r, g, b, a: a || 1 }
+        color: { r, g, b, a: a ?? 1 }
       });
       const typedResult = result;
       return {
         content: [
           {
             type: "text",
-            text: `Set fill color of node "${typedResult.name}" to RGBA(${r}, ${g}, ${b}, ${a || 1})`
+            text: `Set fill color of node "${typedResult.name}" to RGBA(${r}, ${g}, ${b}, ${a ?? 1})`
           }
         ]
       };
@@ -515,7 +518,7 @@ server.tool(
     try {
       const result = await sendCommandToFigma("set_stroke_color", {
         nodeId,
-        color: { r, g, b, a: a || 1 },
+        color: { r, g, b, a: a ?? 1 },
         weight: weight || 1
       });
       const typedResult = result;
@@ -523,7 +526,7 @@ server.tool(
         content: [
           {
             type: "text",
-            text: `Set stroke color of node "${typedResult.name}" to RGBA(${r}, ${g}, ${b}, ${a || 1}) with weight ${weight || 1}`
+            text: `Set stroke color of node "${typedResult.name}" to RGBA(${r}, ${g}, ${b}, ${a ?? 1}) with weight ${weight || 1}`
           }
         ]
       };
@@ -2357,6 +2360,513 @@ function sendCommandToFigma(command, params = {}, timeoutMs = 3e4) {
     ws.send(JSON.stringify(request));
   });
 }
+server.tool(
+  "set_image_fill",
+  "Fill a node in Figma with an image from a local file path, a URL, or base64 data (replaces the node's existing fills)",
+  {
+    nodeId: import_zod.z.string().describe("The ID of the node to fill"),
+    imagePath: import_zod.z.string().optional().describe(
+      "Absolute path to a local image file, read by the MCP server (preferred: keeps image bytes out of the model context)"
+    ),
+    imageUrl: import_zod.z.string().optional().describe(
+      "Image URL, fetched by the MCP server (the Figma plugin cannot fetch arbitrary domains itself)"
+    ),
+    imageBase64: import_zod.z.string().optional().describe(
+      "Base64-encoded image data, with or without a data: URI prefix (only when the image exists nowhere else)"
+    ),
+    scaleMode: import_zod.z.enum(["FILL", "FIT", "CROP", "TILE"]).optional().describe("How the image fills the node (default: FILL)")
+  },
+  async ({ nodeId, imagePath, imageUrl, imageBase64, scaleMode }) => {
+    try {
+      const sources = [imagePath, imageUrl, imageBase64].filter(
+        (source) => source !== void 0 && source !== ""
+      );
+      if (sources.length !== 1) {
+        throw new Error("Provide exactly one of imagePath, imageUrl or imageBase64");
+      }
+      let base64Data;
+      if (imagePath) {
+        base64Data = (await (0, import_promises.readFile)(imagePath)).toString("base64");
+      } else if (imageUrl) {
+        const response = await fetch(imageUrl);
+        if (!response.ok) {
+          throw new Error(`Failed to fetch image URL (HTTP ${response.status})`);
+        }
+        base64Data = Buffer.from(await response.arrayBuffer()).toString("base64");
+      } else {
+        base64Data = imageBase64.replace(/^data:[^;,]+;base64,/, "");
+      }
+      if (base64Data.length > 12 * 1024 * 1024) {
+        throw new Error(
+          "Image is too large to send over the relay (~9MB binary max); downscale it first"
+        );
+      }
+      const result = await sendCommandToFigma("set_image_fill", {
+        nodeId,
+        imageBase64: base64Data,
+        scaleMode: scaleMode || "FILL"
+      });
+      const typedResult = result;
+      const sizeInfo = typedResult.imageWidth ? ` (${typedResult.imageWidth}x${typedResult.imageHeight})` : "";
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Set image fill of node "${typedResult.name}"${sizeInfo} with scale mode ${scaleMode || "FILL"}, imageHash: ${typedResult.imageHash}`
+          }
+        ]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error setting image fill: ${error instanceof Error ? error.message : String(error)}`
+          }
+        ]
+      };
+    }
+  }
+);
+server.tool(
+  "rename_node",
+  "Rename a node in Figma",
+  {
+    nodeId: import_zod.z.string().describe("The ID of the node to rename"),
+    name: import_zod.z.string().describe("The new name for the node")
+  },
+  async ({ nodeId, name }) => {
+    try {
+      const result = await sendCommandToFigma("rename_node", { nodeId, name });
+      const typedResult = result;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Renamed node from "${typedResult.previousName}" to "${typedResult.name}"`
+          }
+        ]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error renaming node: ${error instanceof Error ? error.message : String(error)}`
+          }
+        ]
+      };
+    }
+  }
+);
+server.tool(
+  "create_section",
+  "Create a section in Figma to group related content on the canvas",
+  {
+    x: import_zod.z.number().describe("X position"),
+    y: import_zod.z.number().describe("Y position"),
+    width: import_zod.z.number().describe("Width of the section"),
+    height: import_zod.z.number().describe("Height of the section"),
+    name: import_zod.z.string().optional().describe("Optional name for the section")
+  },
+  async ({ x, y, width, height, name }) => {
+    try {
+      const result = await sendCommandToFigma("create_section", {
+        x,
+        y,
+        width,
+        height,
+        name: name || "Section"
+      });
+      const typedResult = result;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Created section "${typedResult.name}" with ID: ${typedResult.id}`
+          }
+        ]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error creating section: ${error instanceof Error ? error.message : String(error)}`
+          }
+        ]
+      };
+    }
+  }
+);
+server.tool(
+  "set_parent",
+  "Move a node into a new parent node (e.g. a section, frame or group). Preserves the node's absolute position unless x/y are provided",
+  {
+    nodeId: import_zod.z.string().describe("The ID of the node to move"),
+    parentId: import_zod.z.string().describe("The ID of the new parent node (must support children, e.g. a section, frame or group)"),
+    x: import_zod.z.number().optional().describe("Optional X position relative to the new parent"),
+    y: import_zod.z.number().optional().describe("Optional Y position relative to the new parent"),
+    index: import_zod.z.number().optional().describe("Optional child index to insert at (default: appended as last child)")
+  },
+  async ({ nodeId, parentId, x, y, index }) => {
+    try {
+      const result = await sendCommandToFigma("set_parent", {
+        nodeId,
+        parentId,
+        x,
+        y,
+        index
+      });
+      const typedResult = result;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Moved node "${typedResult.name}" into "${typedResult.parentName}" at (${typedResult.x}, ${typedResult.y})`
+          }
+        ]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error setting parent: ${error instanceof Error ? error.message : String(error)}`
+          }
+        ]
+      };
+    }
+  }
+);
+async function relayToFigma(command, params, label, format = (result) => JSON.stringify(result, null, 2)) {
+  try {
+    const result = await sendCommandToFigma(command, params);
+    return { content: [{ type: "text", text: format(result) }] };
+  } catch (error) {
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Error ${label}: ${error instanceof Error ? error.message : String(error)}`
+        }
+      ]
+    };
+  }
+}
+var colorInputSchema = import_zod.z.union([
+  import_zod.z.string().describe("Hex color, e.g. #FF8800 or #FF880080"),
+  import_zod.z.object({
+    r: import_zod.z.number().min(0).max(1),
+    g: import_zod.z.number().min(0).max(1),
+    b: import_zod.z.number().min(0).max(1),
+    a: import_zod.z.number().min(0).max(1).optional()
+  })
+]);
+var variableValueSchema = import_zod.z.union([
+  import_zod.z.boolean(),
+  import_zod.z.number(),
+  import_zod.z.string(),
+  import_zod.z.object({ alias: import_zod.z.string().describe("ID of the variable to alias") }),
+  colorInputSchema
+]);
+var reactionTriggerSchema = import_zod.z.object({
+  type: import_zod.z.enum([
+    "ON_CLICK",
+    "ON_HOVER",
+    "ON_PRESS",
+    "ON_DRAG",
+    "AFTER_TIMEOUT",
+    "MOUSE_ENTER",
+    "MOUSE_LEAVE",
+    "MOUSE_UP",
+    "MOUSE_DOWN",
+    "ON_KEY_DOWN",
+    "ON_MEDIA_HIT",
+    "ON_MEDIA_END"
+  ]),
+  timeout: import_zod.z.number().optional().describe("Required for AFTER_TIMEOUT"),
+  delay: import_zod.z.number().optional().describe("For MOUSE_* triggers (default 0)"),
+  device: import_zod.z.enum(["KEYBOARD", "XBOX_ONE", "PS4", "SWITCH_PRO", "UNKNOWN_CONTROLLER"]).optional().describe("Required for ON_KEY_DOWN"),
+  keyCodes: import_zod.z.array(import_zod.z.number()).optional().describe("Required for ON_KEY_DOWN")
+}).passthrough();
+var reactionTransitionSchema = import_zod.z.object({
+  type: import_zod.z.enum([
+    "DISSOLVE",
+    "SMART_ANIMATE",
+    "SCROLL_ANIMATE",
+    "MOVE_IN",
+    "MOVE_OUT",
+    "PUSH",
+    "SLIDE_IN",
+    "SLIDE_OUT"
+  ]),
+  duration: import_zod.z.number().optional().describe("Seconds (default 0.3)"),
+  easing: import_zod.z.enum([
+    "LINEAR",
+    "EASE_IN",
+    "EASE_OUT",
+    "EASE_IN_AND_OUT",
+    "EASE_IN_BACK",
+    "EASE_OUT_BACK",
+    "EASE_IN_AND_OUT_BACK",
+    "GENTLE",
+    "QUICK",
+    "BOUNCY",
+    "SLOW"
+  ]).optional().describe("Default EASE_OUT"),
+  direction: import_zod.z.enum(["LEFT", "RIGHT", "TOP", "BOTTOM"]).optional().describe("For MOVE_IN, MOVE_OUT, PUSH, SLIDE_IN, SLIDE_OUT (default LEFT)"),
+  matchLayers: import_zod.z.boolean().optional().describe("For directional transitions")
+});
+var reactionActionSchema = import_zod.z.object({
+  type: import_zod.z.enum([
+    "NODE",
+    "BACK",
+    "CLOSE",
+    "URL",
+    "UPDATE_MEDIA_RUNTIME",
+    "SET_VARIABLE",
+    "SET_VARIABLE_MODE",
+    "CONDITIONAL"
+  ]).describe(
+    "NODE navigates/opens overlay/swaps. SET_VARIABLE, SET_VARIABLE_MODE, CONDITIONAL and UPDATE_MEDIA_RUNTIME are passed to Figma unvalidated"
+  ),
+  destinationId: import_zod.z.string().optional().describe("Required for NODE actions"),
+  navigation: import_zod.z.enum(["NAVIGATE", "OVERLAY", "SWAP", "SCROLL_TO", "CHANGE_TO"]).optional().describe("For NODE actions (default NAVIGATE)"),
+  transition: reactionTransitionSchema.optional().describe("Omit for an instant transition"),
+  preserveScrollPosition: import_zod.z.boolean().optional(),
+  overlayRelativePosition: import_zod.z.object({ x: import_zod.z.number(), y: import_zod.z.number() }).optional(),
+  resetVideoPosition: import_zod.z.boolean().optional(),
+  resetScrollPosition: import_zod.z.boolean().optional(),
+  resetInteractiveComponents: import_zod.z.boolean().optional(),
+  url: import_zod.z.string().optional().describe("Required for URL actions"),
+  openInNewTab: import_zod.z.boolean().optional()
+}).passthrough();
+server.tool(
+  "set_reactions",
+  "Create or replace prototype interactions (reactions) on a node. Each reaction pairs a trigger (e.g. ON_CLICK) with actions (e.g. navigate to another frame, open an overlay, go back, open a URL). Use mode 'append' to keep existing reactions.",
+  {
+    nodeId: import_zod.z.string().describe("The node that gets the interaction (frame, component, instance, shape, text...)"),
+    reactions: import_zod.z.array(
+      import_zod.z.object({
+        trigger: reactionTriggerSchema,
+        actions: import_zod.z.array(reactionActionSchema).min(1)
+      })
+    ).describe("Reactions to set. An empty array with mode 'replace' removes all interactions"),
+    mode: import_zod.z.enum(["replace", "append"]).optional().describe("replace (default) overwrites existing reactions, append adds to them")
+  },
+  async ({ nodeId, reactions, mode }) => relayToFigma(
+    "set_reactions",
+    { nodeId, reactions, mode: mode ?? "replace" },
+    "setting reactions",
+    (r) => `Set ${r.reactionCount} reaction(s) on "${r.name}" (${r.id}), mode: ${r.mode}`
+  )
+);
+server.tool(
+  "set_flow_starting_points",
+  "Set the prototype flow starting points (the entry frames) of a page. Replaces the page's existing starting points.",
+  {
+    points: import_zod.z.array(
+      import_zod.z.object({
+        nodeId: import_zod.z.string().describe("Top-level frame ID"),
+        name: import_zod.z.string().describe("Flow name")
+      })
+    ).describe("Flow starting points"),
+    pageId: import_zod.z.string().optional().describe("Page ID (default: current page)")
+  },
+  async ({ points, pageId }) => relayToFigma("set_flow_starting_points", { points, pageId }, "setting flow starting points")
+);
+server.tool(
+  "create_component",
+  "Create a component. Either create an empty component, or convert an existing node (fromNodeId) into a component, keeping its children and styling.",
+  {
+    fromNodeId: import_zod.z.string().optional().describe("Convert this existing node into a component"),
+    x: import_zod.z.number().optional().describe("X position (empty component only, default 0)"),
+    y: import_zod.z.number().optional().describe("Y position (empty component only, default 0)"),
+    width: import_zod.z.number().optional().describe("Width (empty component only, default 100)"),
+    height: import_zod.z.number().optional().describe("Height (empty component only, default 100)"),
+    name: import_zod.z.string().optional().describe("Component name"),
+    parentId: import_zod.z.string().optional().describe("Parent node (empty component only; default current page)")
+  },
+  async (params) => relayToFigma(
+    "create_component",
+    params,
+    "creating component",
+    (r) => `Created component "${r.name}" with ID: ${r.id} (key: ${r.key})`
+  )
+);
+server.tool(
+  "create_component_set",
+  "Combine components into a component set (variants). Provide variantProperties per component to name its variant, e.g. {Size: 'Large', State: 'Hover'}; each component must have a unique combination.",
+  {
+    components: import_zod.z.array(
+      import_zod.z.object({
+        id: import_zod.z.string().describe("Component node ID"),
+        variantProperties: import_zod.z.record(import_zod.z.string()).optional().describe("Variant property values, e.g. {Size: 'Large'}; sets the component name to 'Size=Large'")
+      })
+    ).min(1).describe("Components to combine"),
+    name: import_zod.z.string().optional().describe("Name of the component set"),
+    parentId: import_zod.z.string().optional().describe("Parent for the set (default: parent of the first component)")
+  },
+  async (params) => relayToFigma(
+    "create_component_set",
+    params,
+    "creating component set",
+    (r) => `Created component set "${r.name}" with ID: ${r.id}
+${JSON.stringify(
+      { variantGroupProperties: r.variantGroupProperties, variants: r.variants },
+      null,
+      2
+    )}`
+  )
+);
+server.tool(
+  "add_component_property",
+  "Add a BOOLEAN, TEXT or INSTANCE_SWAP property to a component or component set. Returns the property key to use with bind_component_property. VARIANT properties are created via create_component_set.",
+  {
+    nodeId: import_zod.z.string().describe("Component or component set ID"),
+    name: import_zod.z.string().describe("Property name"),
+    type: import_zod.z.enum(["BOOLEAN", "TEXT", "INSTANCE_SWAP"]).describe("Property type"),
+    defaultValue: import_zod.z.union([import_zod.z.string(), import_zod.z.boolean()]).describe("Default: boolean for BOOLEAN, string for TEXT, component ID for INSTANCE_SWAP"),
+    preferredValues: import_zod.z.array(
+      import_zod.z.object({
+        type: import_zod.z.enum(["COMPONENT", "COMPONENT_SET"]),
+        key: import_zod.z.string()
+      })
+    ).optional().describe("Preferred instances (INSTANCE_SWAP only)")
+  },
+  async (params) => relayToFigma(
+    "add_component_property",
+    params,
+    "adding component property",
+    (r) => `Added property. Key: ${r.propertyKey}
+Definitions: ${JSON.stringify(r.definitions, null, 2)}`
+  )
+);
+server.tool(
+  "bind_component_property",
+  "Link a layer inside a component to a component property: visibility to a BOOLEAN property, text characters to a TEXT property, or the swapped instance to an INSTANCE_SWAP property. Pass null to remove a link.",
+  {
+    nodeId: import_zod.z.string().describe("Layer inside the component"),
+    visible: import_zod.z.string().nullable().optional().describe("BOOLEAN property key (from add_component_property)"),
+    characters: import_zod.z.string().nullable().optional().describe("TEXT property key (text layers only)"),
+    mainComponent: import_zod.z.string().nullable().optional().describe("INSTANCE_SWAP property key (instance layers only)")
+  },
+  async (params) => relayToFigma("bind_component_property", params, "binding component property")
+);
+server.tool(
+  "get_component_properties",
+  "Get the property definitions of a component or component set (including variants), or the current property values of an instance.",
+  {
+    nodeId: import_zod.z.string().describe("Component, component set or instance ID")
+  },
+  async ({ nodeId }) => relayToFigma("get_component_properties", { nodeId }, "getting component properties")
+);
+server.tool(
+  "set_instance_properties",
+  "Set component property values on an instance (variant selection, boolean toggles, text, instance swap). Keys may be the short name (e.g. 'Label') or the full key (e.g. 'Label#12:0').",
+  {
+    nodeId: import_zod.z.string().describe("Instance ID"),
+    properties: import_zod.z.record(import_zod.z.union([import_zod.z.string(), import_zod.z.boolean()])).describe("Property values, e.g. {Size: 'Large', 'Show icon': true, Label: 'Buy'}")
+  },
+  async ({ nodeId, properties }) => relayToFigma("set_instance_properties", { nodeId, properties }, "setting instance properties")
+);
+server.tool(
+  "get_variables",
+  "List local variable collections with their modes and variables (including values per mode). Aliases appear as {type: 'VARIABLE_ALIAS', id}.",
+  {
+    collectionId: import_zod.z.string().optional().describe("Only this collection"),
+    resolvedType: import_zod.z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]).optional().describe("Only variables of this type")
+  },
+  async (params) => relayToFigma("get_variables", params, "getting variables")
+);
+server.tool(
+  "create_variable_collection",
+  "Create a variable collection. Optionally name its modes (e.g. ['Light', 'Dark']); the first name renames the default mode.",
+  {
+    name: import_zod.z.string().describe("Collection name"),
+    modes: import_zod.z.array(import_zod.z.string()).optional().describe("Mode names, e.g. ['Light', 'Dark']")
+  },
+  async ({ name, modes }) => relayToFigma("create_variable_collection", { name, modes }, "creating variable collection")
+);
+server.tool(
+  "add_variable_mode",
+  "Add a mode to an existing variable collection. The number of modes allowed depends on the Figma plan.",
+  {
+    collectionId: import_zod.z.string().describe("Variable collection ID"),
+    name: import_zod.z.string().describe("Mode name")
+  },
+  async ({ collectionId, name }) => relayToFigma("add_variable_mode", { collectionId, name }, "adding variable mode")
+);
+server.tool(
+  "create_variable",
+  "Create a variable in a collection. Provide `value` for the default mode and/or `values` keyed by mode name or ID. Colors accept hex strings or {r,g,b,a} (0-1); use {alias: variableId} to reference another variable.",
+  {
+    collectionId: import_zod.z.string().describe("Variable collection ID"),
+    name: import_zod.z.string().describe("Variable name; use slashes for groups, e.g. 'color/primary'"),
+    resolvedType: import_zod.z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]).describe("Variable type"),
+    value: variableValueSchema.optional().describe("Value for the default mode"),
+    values: import_zod.z.record(variableValueSchema).optional().describe("Values keyed by mode name or mode ID, e.g. {Light: '#fff', Dark: '#000'}"),
+    description: import_zod.z.string().optional(),
+    scopes: import_zod.z.array(import_zod.z.string()).optional().describe("Figma VariableScope values, e.g. ['ALL_FILLS'], ['CORNER_RADIUS'], ['TEXT_CONTENT']")
+  },
+  async (params) => relayToFigma(
+    "create_variable",
+    params,
+    "creating variable",
+    (r) => `Created variable "${r.name}" (${r.resolvedType}) with ID: ${r.id}`
+  )
+);
+server.tool(
+  "set_variable_value",
+  "Set a variable's value for one mode (the default mode if none given).",
+  {
+    variableId: import_zod.z.string().describe("Variable ID"),
+    value: variableValueSchema.describe("New value (hex or {r,g,b,a} for colors; {alias: variableId} to alias)"),
+    mode: import_zod.z.string().optional().describe("Mode name or ID (default: the collection's default mode)")
+  },
+  async ({ variableId, value, mode }) => relayToFigma("set_variable_value", { variableId, value, mode }, "setting variable value")
+);
+server.tool(
+  "delete_variable",
+  "Delete a variable, or an entire variable collection with all its variables. Provide exactly one of variableId or collectionId. Bindings to deleted variables are lost.",
+  {
+    variableId: import_zod.z.string().optional().describe("Variable to delete"),
+    collectionId: import_zod.z.string().optional().describe("Collection to delete (removes all its variables)")
+  },
+  async ({ variableId, collectionId }) => relayToFigma(
+    "delete_variable",
+    { variableId, collectionId },
+    "deleting variable",
+    (r) => `Deleted ${r.deleted} "${r.name}" (${r.id})`
+  )
+);
+server.tool(
+  "bind_variable",
+  "Bind a variable to a node property, or unbind it by omitting variableId. Use field 'fills' or 'strokes' for COLOR variables (SOLID paint at `index`). Other fields take scalar variables: width, height, minWidth, maxWidth, minHeight, maxHeight, itemSpacing, counterAxisSpacing, paddingLeft, paddingRight, paddingTop, paddingBottom, topLeftRadius, topRightRadius, bottomLeftRadius, bottomRightRadius, strokeWeight, opacity, visible, characters, fontSize, fontFamily, fontWeight, lineHeight, letterSpacing.",
+  {
+    nodeId: import_zod.z.string().describe("Node ID"),
+    field: import_zod.z.string().describe("Node field to bind, e.g. 'fills', 'itemSpacing', 'paddingLeft'"),
+    variableId: import_zod.z.string().optional().describe("Variable ID; omit to unbind"),
+    index: import_zod.z.number().optional().describe("Paint index for fills/strokes (default 0)")
+  },
+  async ({ nodeId, field, variableId, index }) => relayToFigma(
+    "bind_variable",
+    { nodeId, field, variableId, index },
+    "binding variable",
+    (r) => r.variableId ? `Bound variable ${r.variableId} to ${r.field} of "${r.name}"` : `Unbound ${r.field} on "${r.name}"`
+  )
+);
+server.tool(
+  "set_variable_mode",
+  "Pin a node (frame, component, section...) to a specific mode of a variable collection, e.g. show a screen in Dark mode.",
+  {
+    nodeId: import_zod.z.string().describe("Node ID"),
+    collectionId: import_zod.z.string().describe("Variable collection ID"),
+    mode: import_zod.z.string().describe("Mode name or ID")
+  },
+  async ({ nodeId, collectionId, mode }) => relayToFigma("set_variable_mode", { nodeId, collectionId, mode }, "setting variable mode")
+);
 server.tool(
   "join_channel",
   "Join a specific channel to communicate with Figma",

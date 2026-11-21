@@ -2662,7 +2662,23 @@ type FigmaCommand =
   | "set_image_fill"
   | "rename_node"
   | "create_section"
-  | "set_parent";
+  | "set_parent"
+  | "set_reactions"
+  | "set_flow_starting_points"
+  | "create_component"
+  | "create_component_set"
+  | "add_component_property"
+  | "bind_component_property"
+  | "get_component_properties"
+  | "set_instance_properties"
+  | "get_variables"
+  | "create_variable_collection"
+  | "add_variable_mode"
+  | "create_variable"
+  | "set_variable_value"
+  | "delete_variable"
+  | "bind_variable"
+  | "set_variable_mode";
 
 type CommandParams = {
   get_document_info: Record<string, never>;
@@ -3289,6 +3305,424 @@ server.tool(
       };
     }
   }
+);
+
+// ---------------------------------------------------------------------------
+// Prototyping, components and variables
+// ---------------------------------------------------------------------------
+
+// Shared wrapper: forwards a command to Figma and renders the result as text.
+async function relayToFigma(
+  command: FigmaCommand,
+  params: unknown,
+  label: string,
+  format: (result: any) => string = (result) => JSON.stringify(result, null, 2)
+) {
+  try {
+    const result = await sendCommandToFigma(command, params);
+    return { content: [{ type: "text" as const, text: format(result) }] };
+  } catch (error) {
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: `Error ${label}: ${error instanceof Error ? error.message : String(error)}`,
+        },
+      ],
+    };
+  }
+}
+
+const colorInputSchema = z.union([
+  z.string().describe("Hex color, e.g. #FF8800 or #FF880080"),
+  z.object({
+    r: z.number().min(0).max(1),
+    g: z.number().min(0).max(1),
+    b: z.number().min(0).max(1),
+    a: z.number().min(0).max(1).optional(),
+  }),
+]);
+
+const variableValueSchema = z.union([
+  z.boolean(),
+  z.number(),
+  z.string(),
+  z.object({ alias: z.string().describe("ID of the variable to alias") }),
+  colorInputSchema,
+]);
+
+const reactionTriggerSchema = z
+  .object({
+    type: z.enum([
+      "ON_CLICK",
+      "ON_HOVER",
+      "ON_PRESS",
+      "ON_DRAG",
+      "AFTER_TIMEOUT",
+      "MOUSE_ENTER",
+      "MOUSE_LEAVE",
+      "MOUSE_UP",
+      "MOUSE_DOWN",
+      "ON_KEY_DOWN",
+      "ON_MEDIA_HIT",
+      "ON_MEDIA_END",
+    ]),
+    timeout: z.number().optional().describe("Required for AFTER_TIMEOUT"),
+    delay: z.number().optional().describe("For MOUSE_* triggers (default 0)"),
+    device: z
+      .enum(["KEYBOARD", "XBOX_ONE", "PS4", "SWITCH_PRO", "UNKNOWN_CONTROLLER"])
+      .optional()
+      .describe("Required for ON_KEY_DOWN"),
+    keyCodes: z.array(z.number()).optional().describe("Required for ON_KEY_DOWN"),
+  })
+  .passthrough();
+
+const reactionTransitionSchema = z.object({
+  type: z.enum([
+    "DISSOLVE",
+    "SMART_ANIMATE",
+    "SCROLL_ANIMATE",
+    "MOVE_IN",
+    "MOVE_OUT",
+    "PUSH",
+    "SLIDE_IN",
+    "SLIDE_OUT",
+  ]),
+  duration: z.number().optional().describe("Seconds (default 0.3)"),
+  easing: z
+    .enum([
+      "LINEAR",
+      "EASE_IN",
+      "EASE_OUT",
+      "EASE_IN_AND_OUT",
+      "EASE_IN_BACK",
+      "EASE_OUT_BACK",
+      "EASE_IN_AND_OUT_BACK",
+      "GENTLE",
+      "QUICK",
+      "BOUNCY",
+      "SLOW",
+    ])
+    .optional()
+    .describe("Default EASE_OUT"),
+  direction: z
+    .enum(["LEFT", "RIGHT", "TOP", "BOTTOM"])
+    .optional()
+    .describe("For MOVE_IN, MOVE_OUT, PUSH, SLIDE_IN, SLIDE_OUT (default LEFT)"),
+  matchLayers: z.boolean().optional().describe("For directional transitions"),
+});
+
+const reactionActionSchema = z
+  .object({
+    type: z
+      .enum([
+        "NODE",
+        "BACK",
+        "CLOSE",
+        "URL",
+        "UPDATE_MEDIA_RUNTIME",
+        "SET_VARIABLE",
+        "SET_VARIABLE_MODE",
+        "CONDITIONAL",
+      ])
+      .describe(
+        "NODE navigates/opens overlay/swaps. SET_VARIABLE, SET_VARIABLE_MODE, CONDITIONAL and UPDATE_MEDIA_RUNTIME are passed to Figma unvalidated"
+      ),
+    destinationId: z.string().optional().describe("Required for NODE actions"),
+    navigation: z
+      .enum(["NAVIGATE", "OVERLAY", "SWAP", "SCROLL_TO", "CHANGE_TO"])
+      .optional()
+      .describe("For NODE actions (default NAVIGATE)"),
+    transition: reactionTransitionSchema
+      .optional()
+      .describe("Omit for an instant transition"),
+    preserveScrollPosition: z.boolean().optional(),
+    overlayRelativePosition: z
+      .object({ x: z.number(), y: z.number() })
+      .optional(),
+    resetVideoPosition: z.boolean().optional(),
+    resetScrollPosition: z.boolean().optional(),
+    resetInteractiveComponents: z.boolean().optional(),
+    url: z.string().optional().describe("Required for URL actions"),
+    openInNewTab: z.boolean().optional(),
+  })
+  .passthrough();
+
+// Prototyping: set_reactions
+server.tool(
+  "set_reactions",
+  "Create or replace prototype interactions (reactions) on a node. Each reaction pairs a trigger (e.g. ON_CLICK) with actions (e.g. navigate to another frame, open an overlay, go back, open a URL). Use mode 'append' to keep existing reactions.",
+  {
+    nodeId: z.string().describe("The node that gets the interaction (frame, component, instance, shape, text...)"),
+    reactions: z
+      .array(
+        z.object({
+          trigger: reactionTriggerSchema,
+          actions: z.array(reactionActionSchema).min(1),
+        })
+      )
+      .describe("Reactions to set. An empty array with mode 'replace' removes all interactions"),
+    mode: z
+      .enum(["replace", "append"])
+      .optional()
+      .describe("replace (default) overwrites existing reactions, append adds to them"),
+  },
+  async ({ nodeId, reactions, mode }: any) =>
+    relayToFigma(
+      "set_reactions",
+      { nodeId, reactions, mode: mode ?? "replace" },
+      "setting reactions",
+      (r) => `Set ${r.reactionCount} reaction(s) on "${r.name}" (${r.id}), mode: ${r.mode}`
+    )
+);
+
+server.tool(
+  "set_flow_starting_points",
+  "Set the prototype flow starting points (the entry frames) of a page. Replaces the page's existing starting points.",
+  {
+    points: z
+      .array(
+        z.object({
+          nodeId: z.string().describe("Top-level frame ID"),
+          name: z.string().describe("Flow name"),
+        })
+      )
+      .describe("Flow starting points"),
+    pageId: z.string().optional().describe("Page ID (default: current page)"),
+  },
+  async ({ points, pageId }: any) =>
+    relayToFigma("set_flow_starting_points", { points, pageId }, "setting flow starting points")
+);
+
+// Components
+server.tool(
+  "create_component",
+  "Create a component. Either create an empty component, or convert an existing node (fromNodeId) into a component, keeping its children and styling.",
+  {
+    fromNodeId: z.string().optional().describe("Convert this existing node into a component"),
+    x: z.number().optional().describe("X position (empty component only, default 0)"),
+    y: z.number().optional().describe("Y position (empty component only, default 0)"),
+    width: z.number().optional().describe("Width (empty component only, default 100)"),
+    height: z.number().optional().describe("Height (empty component only, default 100)"),
+    name: z.string().optional().describe("Component name"),
+    parentId: z.string().optional().describe("Parent node (empty component only; default current page)"),
+  },
+  async (params: any) =>
+    relayToFigma(
+      "create_component",
+      params,
+      "creating component",
+      (r) => `Created component "${r.name}" with ID: ${r.id} (key: ${r.key})`
+    )
+);
+
+server.tool(
+  "create_component_set",
+  "Combine components into a component set (variants). Provide variantProperties per component to name its variant, e.g. {Size: 'Large', State: 'Hover'}; each component must have a unique combination.",
+  {
+    components: z
+      .array(
+        z.object({
+          id: z.string().describe("Component node ID"),
+          variantProperties: z
+            .record(z.string())
+            .optional()
+            .describe("Variant property values, e.g. {Size: 'Large'}; sets the component name to 'Size=Large'"),
+        })
+      )
+      .min(1)
+      .describe("Components to combine"),
+    name: z.string().optional().describe("Name of the component set"),
+    parentId: z.string().optional().describe("Parent for the set (default: parent of the first component)"),
+  },
+  async (params: any) =>
+    relayToFigma(
+      "create_component_set",
+      params,
+      "creating component set",
+      (r) =>
+        `Created component set "${r.name}" with ID: ${r.id}\n${JSON.stringify(
+          { variantGroupProperties: r.variantGroupProperties, variants: r.variants },
+          null,
+          2
+        )}`
+    )
+);
+
+server.tool(
+  "add_component_property",
+  "Add a BOOLEAN, TEXT or INSTANCE_SWAP property to a component or component set. Returns the property key to use with bind_component_property. VARIANT properties are created via create_component_set.",
+  {
+    nodeId: z.string().describe("Component or component set ID"),
+    name: z.string().describe("Property name"),
+    type: z.enum(["BOOLEAN", "TEXT", "INSTANCE_SWAP"]).describe("Property type"),
+    defaultValue: z
+      .union([z.string(), z.boolean()])
+      .describe("Default: boolean for BOOLEAN, string for TEXT, component ID for INSTANCE_SWAP"),
+    preferredValues: z
+      .array(
+        z.object({
+          type: z.enum(["COMPONENT", "COMPONENT_SET"]),
+          key: z.string(),
+        })
+      )
+      .optional()
+      .describe("Preferred instances (INSTANCE_SWAP only)"),
+  },
+  async (params: any) =>
+    relayToFigma("add_component_property", params, "adding component property", (r) =>
+      `Added property. Key: ${r.propertyKey}\nDefinitions: ${JSON.stringify(r.definitions, null, 2)}`
+    )
+);
+
+server.tool(
+  "bind_component_property",
+  "Link a layer inside a component to a component property: visibility to a BOOLEAN property, text characters to a TEXT property, or the swapped instance to an INSTANCE_SWAP property. Pass null to remove a link.",
+  {
+    nodeId: z.string().describe("Layer inside the component"),
+    visible: z.string().nullable().optional().describe("BOOLEAN property key (from add_component_property)"),
+    characters: z.string().nullable().optional().describe("TEXT property key (text layers only)"),
+    mainComponent: z.string().nullable().optional().describe("INSTANCE_SWAP property key (instance layers only)"),
+  },
+  async (params: any) =>
+    relayToFigma("bind_component_property", params, "binding component property")
+);
+
+server.tool(
+  "get_component_properties",
+  "Get the property definitions of a component or component set (including variants), or the current property values of an instance.",
+  {
+    nodeId: z.string().describe("Component, component set or instance ID"),
+  },
+  async ({ nodeId }: any) =>
+    relayToFigma("get_component_properties", { nodeId }, "getting component properties")
+);
+
+server.tool(
+  "set_instance_properties",
+  "Set component property values on an instance (variant selection, boolean toggles, text, instance swap). Keys may be the short name (e.g. 'Label') or the full key (e.g. 'Label#12:0').",
+  {
+    nodeId: z.string().describe("Instance ID"),
+    properties: z
+      .record(z.union([z.string(), z.boolean()]))
+      .describe("Property values, e.g. {Size: 'Large', 'Show icon': true, Label: 'Buy'}"),
+  },
+  async ({ nodeId, properties }: any) =>
+    relayToFigma("set_instance_properties", { nodeId, properties }, "setting instance properties")
+);
+
+// Variables
+server.tool(
+  "get_variables",
+  "List local variable collections with their modes and variables (including values per mode). Aliases appear as {type: 'VARIABLE_ALIAS', id}.",
+  {
+    collectionId: z.string().optional().describe("Only this collection"),
+    resolvedType: z
+      .enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"])
+      .optional()
+      .describe("Only variables of this type"),
+  },
+  async (params: any) => relayToFigma("get_variables", params, "getting variables")
+);
+
+server.tool(
+  "create_variable_collection",
+  "Create a variable collection. Optionally name its modes (e.g. ['Light', 'Dark']); the first name renames the default mode.",
+  {
+    name: z.string().describe("Collection name"),
+    modes: z.array(z.string()).optional().describe("Mode names, e.g. ['Light', 'Dark']"),
+  },
+  async ({ name, modes }: any) =>
+    relayToFigma("create_variable_collection", { name, modes }, "creating variable collection")
+);
+
+server.tool(
+  "add_variable_mode",
+  "Add a mode to an existing variable collection. The number of modes allowed depends on the Figma plan.",
+  {
+    collectionId: z.string().describe("Variable collection ID"),
+    name: z.string().describe("Mode name"),
+  },
+  async ({ collectionId, name }: any) =>
+    relayToFigma("add_variable_mode", { collectionId, name }, "adding variable mode")
+);
+
+server.tool(
+  "create_variable",
+  "Create a variable in a collection. Provide `value` for the default mode and/or `values` keyed by mode name or ID. Colors accept hex strings or {r,g,b,a} (0-1); use {alias: variableId} to reference another variable.",
+  {
+    collectionId: z.string().describe("Variable collection ID"),
+    name: z.string().describe("Variable name; use slashes for groups, e.g. 'color/primary'"),
+    resolvedType: z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]).describe("Variable type"),
+    value: variableValueSchema.optional().describe("Value for the default mode"),
+    values: z
+      .record(variableValueSchema)
+      .optional()
+      .describe("Values keyed by mode name or mode ID, e.g. {Light: '#fff', Dark: '#000'}"),
+    description: z.string().optional(),
+    scopes: z
+      .array(z.string())
+      .optional()
+      .describe("Figma VariableScope values, e.g. ['ALL_FILLS'], ['CORNER_RADIUS'], ['TEXT_CONTENT']"),
+  },
+  async (params: any) =>
+    relayToFigma("create_variable", params, "creating variable", (r) =>
+      `Created variable "${r.name}" (${r.resolvedType}) with ID: ${r.id}`
+    )
+);
+
+server.tool(
+  "set_variable_value",
+  "Set a variable's value for one mode (the default mode if none given).",
+  {
+    variableId: z.string().describe("Variable ID"),
+    value: variableValueSchema.describe("New value (hex or {r,g,b,a} for colors; {alias: variableId} to alias)"),
+    mode: z.string().optional().describe("Mode name or ID (default: the collection's default mode)"),
+  },
+  async ({ variableId, value, mode }: any) =>
+    relayToFigma("set_variable_value", { variableId, value, mode }, "setting variable value")
+);
+
+server.tool(
+  "delete_variable",
+  "Delete a variable, or an entire variable collection with all its variables. Provide exactly one of variableId or collectionId. Bindings to deleted variables are lost.",
+  {
+    variableId: z.string().optional().describe("Variable to delete"),
+    collectionId: z.string().optional().describe("Collection to delete (removes all its variables)"),
+  },
+  async ({ variableId, collectionId }: any) =>
+    relayToFigma("delete_variable", { variableId, collectionId }, "deleting variable", (r) =>
+      `Deleted ${r.deleted} "${r.name}" (${r.id})`
+    )
+);
+
+server.tool(
+  "bind_variable",
+  "Bind a variable to a node property, or unbind it by omitting variableId. Use field 'fills' or 'strokes' for COLOR variables (SOLID paint at `index`). Other fields take scalar variables: width, height, minWidth, maxWidth, minHeight, maxHeight, itemSpacing, counterAxisSpacing, paddingLeft, paddingRight, paddingTop, paddingBottom, topLeftRadius, topRightRadius, bottomLeftRadius, bottomRightRadius, strokeWeight, opacity, visible, characters, fontSize, fontFamily, fontWeight, lineHeight, letterSpacing.",
+  {
+    nodeId: z.string().describe("Node ID"),
+    field: z.string().describe("Node field to bind, e.g. 'fills', 'itemSpacing', 'paddingLeft'"),
+    variableId: z.string().optional().describe("Variable ID; omit to unbind"),
+    index: z.number().optional().describe("Paint index for fills/strokes (default 0)"),
+  },
+  async ({ nodeId, field, variableId, index }: any) =>
+    relayToFigma("bind_variable", { nodeId, field, variableId, index }, "binding variable", (r) =>
+      r.variableId
+        ? `Bound variable ${r.variableId} to ${r.field} of "${r.name}"`
+        : `Unbound ${r.field} on "${r.name}"`
+    )
+);
+
+server.tool(
+  "set_variable_mode",
+  "Pin a node (frame, component, section...) to a specific mode of a variable collection, e.g. show a screen in Dark mode.",
+  {
+    nodeId: z.string().describe("Node ID"),
+    collectionId: z.string().describe("Variable collection ID"),
+    mode: z.string().describe("Mode name or ID"),
+  },
+  async ({ nodeId, collectionId, mode }: any) =>
+    relayToFigma("set_variable_mode", { nodeId, collectionId, mode }, "setting variable mode")
 );
 
 // Update the join_channel tool
