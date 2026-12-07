@@ -109,18 +109,34 @@ bun socket
 
 ## Local Development Setup
 
-To develop, update your mcp config to direct to your local directory.
+The default config (`bunx cursor-talk-to-figma-mcp@latest`) runs the **published npm package**, which can lag behind this repo. Tools added or changed locally (for example `rename_node`, `set_parent`, `create_section`, `set_text_style`, `set_text_auto_resize`, and the new `create_text` sizing/font params) only exist once you run the local build.
+
+The quickest way is `bun setup` from the repo root. It installs, builds, writes `.cursor/mcp.json` with this machine's path, and adds a local-scope Claude Code server. After pulling new changes, run it again (or just `bun run build`) and restart your MCP client. To do it by hand:
+
+1. Build the server: `bun run build` (outputs `dist/server.js`). Use `bun run dev` to rebuild on save.
+2. Point your MCP client at the build, using an absolute path (forward slashes work on Windows too):
 
 ```json
 {
   "mcpServers": {
     "TalkToFigma": {
       "command": "bun",
-      "args": ["/path-to-repo/src/talk_to_figma_mcp/server.ts"]
+      "args": ["/path-to-repo/dist/server.js"]
     }
   }
 }
 ```
+
+`node /path-to-repo/dist/server.js` works as well. To skip the build step, run the TypeScript source directly with `bun /path-to-repo/src/talk_to_figma_mcp/server.ts`.
+
+For Claude Code you can add a local-scope override instead of editing the checked-in `.mcp.json`. A local-scope server with the same name takes precedence over the project one:
+
+```bash
+claude mcp add --scope local TalkToFigma -- bun /path-to-repo/dist/server.js
+```
+
+3. Restart the MCP server (restart Cursor or Claude Code, or toggle the server off and on) so it picks up the new build.
+4. Plugin changes (`src/cursor_mcp_plugin/code.js`) need no build: close the plugin in Figma and run it again from Plugins → Development → Cursor MCP Plugin, then rejoin the channel.
 
 ## MCP Tools
 
@@ -154,20 +170,22 @@ The MCP server provides the following tools for interacting with Figma:
 - `create_rectangle` - Create a new rectangle with position, size, and optional name
 - `create_frame` - Create a new frame with position, size, and optional name
 - `create_section` - Create a section to group related content on the canvas
-- `create_text` - Create a new text node with customizable font properties
+- `create_text` - Create a new text node: `fontFamily`, `fontStyle` (exact style name, e.g. "Light Italic") or `fontWeight`, `lineHeight`, `letterSpacing`, `textAlignHorizontal`, `textCase`, plus sizing: `width` (wraps the text, auto-height), `textAutoResize`, `layoutSizingHorizontal`/`Vertical`
 
 ### Modifying text content
 
 - `scan_text_nodes` - Scan text nodes with intelligent chunking for large designs
 - `set_text_content` - Set the text content of a single text node
 - `set_multiple_text_contents` - Batch update multiple text nodes efficiently
+- `set_text_style` - Change font family/style/weight, size, line height, letter spacing, alignment or case on an existing text node (fonts are loaded for you)
+- `set_text_auto_resize` - Set a text box's auto-resize mode (`HEIGHT` + width for wrapping paragraphs, `WIDTH_AND_HEIGHT` for labels, `NONE`, `TRUNCATE`)
 
 ### Auto Layout & Spacing
 
 - `set_layout_mode` - Set the layout mode and wrap behavior of a frame (NONE, HORIZONTAL, VERTICAL)
 - `set_padding` - Set padding values for an auto-layout frame (top, right, bottom, left)
 - `set_axis_align` - Set primary and counter axis alignment for auto-layout frames
-- `set_layout_sizing` - Set horizontal and vertical sizing modes for auto-layout frames (FIXED, HUG, FILL)
+- `set_layout_sizing` - Set horizontal and vertical sizing modes (FIXED, HUG, FILL) on auto-layout frames, children of auto-layout frames, and text nodes (HUG maps to text auto-resize)
 - `set_item_spacing` - Set distance between children in an auto-layout frame
 
 ### Styling

@@ -239,6 +239,10 @@ async function handleCommand(command, params) {
       return await setAxisAlign(params);
     case "set_layout_sizing":
       return await setLayoutSizing(params);
+    case "set_text_style":
+      return await setTextStyle(params);
+    case "set_text_auto_resize":
+      return await setTextAutoResize(params);
     case "set_item_spacing":
       return await setItemSpacing(params);
     case "get_reactions":
@@ -710,6 +714,338 @@ async function readMyDesign() {
   }
 }
 
+// ============================================================================
+// Shared helpers for node creation, layout sizing and fonts
+// ============================================================================
+
+function isAutoLayout(node) {
+  return !!node && "layoutMode" in node && !!node.layoutMode && node.layoutMode !== "NONE";
+}
+
+// Resolve (and validate) the parent BEFORE creating a node, so a bad parentId
+// can never leave a freshly created node orphaned on the current page.
+async function resolveParent(parentId) {
+  if (!parentId) return figma.currentPage;
+  const parentNode = await figma.getNodeByIdAsync(parentId);
+  if (!parentNode) {
+    throw new Error(`Parent node not found with ID: ${parentId}`);
+  }
+  if (!("appendChild" in parentNode)) {
+    throw new Error(`Parent node does not support children: ${parentId}`);
+  }
+  return parentNode;
+}
+
+// Remove a node created by a failed command so it isn't left behind.
+function removeQuietly(node) {
+  try {
+    if (node && !node.removed) node.remove();
+  } catch (e) {
+    console.warn("Failed to clean up node after error", e);
+  }
+}
+
+function rgbaToPaint(color, fallback) {
+  const c = color || fallback;
+  return {
+    type: "SOLID",
+    color: {
+      r: parseFloat(c.r) || 0,
+      g: parseFloat(c.g) || 0,
+      b: parseFloat(c.b) || 0,
+    },
+    opacity: c.a === undefined || c.a === null ? 1 : parseFloat(c.a),
+  };
+}
+
+// Load every font used by a text node. Required before mutating characters,
+// fontSize, lineHeight, letterSpacing, textAutoResize, resize(), etc.
+async function loadNodeFonts(node) {
+  let fonts;
+  if (node.fontName !== figma.mixed) {
+    fonts = [node.fontName];
+  } else {
+    fonts = node.getRangeAllFontNames(0, node.characters.length);
+  }
+  await Promise.all(fonts.map((f) => figma.loadFontAsync(f)));
+}
+
+// Map an auto-resize mode back to the HUG/FIXED sizing it implies per axis.
+function textSizingFromAutoResize(mode) {
+  switch (mode) {
+    case "WIDTH_AND_HEIGHT":
+      return { h: "HUG", v: "HUG" };
+    case "HEIGHT":
+      return { h: "FIXED", v: "HUG" };
+    default:
+      return { h: "FIXED", v: "FIXED" };
+  }
+}
+
+// Apply layoutSizingHorizontal/Vertical to a node that is ALREADY appended to
+// its final parent. FILL needs an auto-layout parent; HUG needs the node itself
+// to be an auto-layout frame (or a text node, where HUG maps to textAutoResize).
+// strict=true throws on an invalid combination; strict=false skips it and
+// returns a warning instead (used by the create_* commands).
+async function applyLayoutSizing(node, horizontal, vertical, strict) {
+  const warnings = [];
+  // In non-strict mode the offending value is dropped; `fallback` says what
+  // happened instead.
+  const fail = (msg, fallback) => {
+    if (strict) throw new Error(msg);
+    warnings.push(`${msg}; ${fallback || "skipped"}`);
+  };
+  const parentIsAutoLayout = isAutoLayout(node.parent);
+
+  if (horizontal === undefined && vertical === undefined) return warnings;
+
+  const valid = ["FIXED", "HUG", "FILL"];
+  for (const [axis, value] of [["layoutSizingHorizontal", horizontal], ["layoutSizingVertical", vertical]]) {
+    if (value !== undefined && !valid.includes(value)) {
+      throw new Error(`Invalid ${axis} value "${value}". Must be one of: FIXED, HUG, FILL`);
+    }
+  }
+
+  if (node.type === "TEXT") {
+    await loadNodeFonts(node);
+    const current = textSizingFromAutoResize(node.textAutoResize);
+    let h = horizontal === undefined ? current.h : horizontal;
+    let v = vertical === undefined ? current.v : vertical;
+
+    if ((h === "FILL" || v === "FILL") && !parentIsAutoLayout) {
+      fail("FILL sizing on a text node needs a parent with auto-layout");
+      if (h === "FILL") h = current.h === "HUG" ? "HUG" : "FIXED";
+      if (v === "FILL") v = current.v === "HUG" ? "HUG" : "FIXED";
+    }
+    if (h === "HUG" && v !== "HUG" && horizontal === undefined) {
+      // Auto-width text asked for a fixed/fill height: keep the current width fixed.
+      h = "FIXED";
+    } else if (h === "HUG" && v !== "HUG") {
+      fail(
+        "Horizontal HUG on a text node implies vertical HUG (textAutoResize WIDTH_AND_HEIGHT)",
+        "used vertical HUG"
+      );
+      v = "HUG";
+    }
+
+    // 1. textAutoResize carries the HUG part.
+    if (h === "HUG") {
+      node.textAutoResize = "WIDTH_AND_HEIGHT";
+    } else if (v === "HUG") {
+      node.textAutoResize = "HEIGHT";
+    } else if (node.textAutoResize !== "TRUNCATE") {
+      node.textAutoResize = "NONE";
+    }
+
+    // 2. Inside auto-layout, FILL/FIXED go through the layoutSizing setters.
+    // Only touch axes the caller asked for, so an existing FILL on the other
+    // axis (which textAutoResize can't express) is preserved.
+    if (parentIsAutoLayout) {
+      if (horizontal !== undefined && h !== "HUG") node.layoutSizingHorizontal = h;
+      if (vertical !== undefined && v !== "HUG") node.layoutSizingVertical = v;
+    }
+    return warnings;
+  }
+
+  if (!("layoutSizingHorizontal" in node)) {
+    fail(`Node type ${node.type} does not support layout sizing`);
+    return warnings;
+  }
+
+  const selfIsAutoLayout = isAutoLayout(node);
+  const apply = (axis, value) => {
+    if (value === undefined) return;
+    if (value === "FILL" && !parentIsAutoLayout) {
+      return fail(`${axis} FILL needs a parent with auto-layout`);
+    }
+    if (value === "HUG" && !selfIsAutoLayout) {
+      return fail(`${axis} HUG needs the node itself to have auto-layout (layoutMode HORIZONTAL/VERTICAL)`);
+    }
+    if (value === "FIXED" && !selfIsAutoLayout && !parentIsAutoLayout) {
+      return; // Already fixed; nothing to change outside auto-layout.
+    }
+    node[axis] = value;
+  };
+  apply("layoutSizingHorizontal", horizontal);
+  apply("layoutSizingVertical", vertical);
+  return warnings;
+}
+
+// ---- Font resolution --------------------------------------------------------
+
+let availableFontsCache = null;
+
+async function getAvailableFonts() {
+  if (!availableFontsCache) {
+    availableFontsCache = await figma.listAvailableFontsAsync();
+  }
+  return availableFontsCache;
+}
+
+const normalizeStyleName = (s) => String(s).toLowerCase().replace(/[\s_-]+/g, "");
+
+// Style names commonly used for each CSS weight, across type foundries.
+const WEIGHT_STYLE_NAMES = {
+  100: ["Thin", "Hairline"],
+  200: ["Extra Light", "ExtraLight", "Ultra Light", "UltraLight"],
+  300: ["Light"],
+  400: ["Regular", "Normal", "Book", "Roman"],
+  500: ["Medium"],
+  600: ["Semi Bold", "SemiBold", "Demi Bold", "DemiBold"],
+  700: ["Bold"],
+  800: ["Extra Bold", "ExtraBold", "Ultra Bold", "UltraBold", "Heavy"],
+  900: ["Black", "Heavy"],
+};
+
+function weightFromStyleName(style) {
+  const n = normalizeStyleName(style);
+  if (n.includes("thin") || n.includes("hairline")) return 100;
+  if (n.includes("extralight") || n.includes("ultralight")) return 200;
+  if (n.includes("semibold") || n.includes("demibold")) return 600;
+  if (n.includes("extrabold") || n.includes("ultrabold")) return 800;
+  if (n.includes("black") || n.includes("heavy")) return 900;
+  if (n.includes("light")) return 300;
+  if (n.includes("medium")) return 500;
+  if (n.includes("bold")) return 700;
+  return 400;
+}
+
+function styleNamesForWeight(weight, italic) {
+  const names = WEIGHT_STYLE_NAMES[weight] || [];
+  if (!italic) return names;
+  const out = names.map((n) => `${n} Italic`);
+  if (weight === 400) out.push("Italic");
+  return out;
+}
+
+// Resolve { family, style } against the fonts Figma actually has, then load it.
+// - style: an explicit style name ("Light Italic", "SemiBold"); matched
+//   ignoring case and spaces.
+// - weight: CSS weight (100-900); picks that weight or the nearest available.
+// - preferStyle: keep this style if the family has it (used when only the
+//   family changes), else fall back to its weight.
+// Returns { fontName, warning? }; throws if the family or explicit style is
+// missing, listing what is available.
+async function resolveFont({ family, style, weight, preferStyle }) {
+  const fonts = await getAvailableFonts();
+  let matches = fonts.filter((f) => f.fontName.family === family);
+  if (!matches.length) {
+    const lower = String(family).toLowerCase();
+    matches = fonts.filter((f) => f.fontName.family.toLowerCase() === lower);
+  }
+  if (!matches.length) {
+    throw new Error(`Font family "${family}" is not available in Figma`);
+  }
+  const realFamily = matches[0].fontName.family;
+  const styles = matches.map((f) => f.fontName.style);
+  const findStyle = (candidates) => {
+    for (const c of candidates) {
+      const hit = styles.find((s) => normalizeStyleName(s) === normalizeStyleName(c));
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  let chosen = null;
+  let warning;
+  if (style) {
+    chosen = findStyle([style]);
+    if (!chosen) {
+      throw new Error(
+        `Style "${style}" is not available for "${realFamily}". Available styles: ${styles.join(", ")}`
+      );
+    }
+  } else {
+    if (preferStyle) chosen = findStyle([preferStyle]);
+    if (!chosen) {
+      const italic = preferStyle ? normalizeStyleName(preferStyle).includes("italic") : false;
+      let target = weight !== undefined && weight !== null ? Number(weight) : preferStyle ? weightFromStyleName(preferStyle) : 400;
+      target = Math.min(900, Math.max(100, Math.round(target / 100) * 100 || 400));
+      // Search outward from the requested weight: 400, 500, 300, 600, 200...
+      for (let d = 0; d <= 800 && !chosen; d += 100) {
+        for (const w of d === 0 ? [target] : [target + d, target - d]) {
+          if (w < 100 || w > 900 || chosen) continue;
+          chosen = findStyle(styleNamesForWeight(w, italic));
+          if (chosen && d > 0) {
+            warning = `"${realFamily}" has no weight ${target}; used "${chosen}"`;
+          }
+        }
+      }
+      if (!chosen && italic) {
+        // No italic cut at all: retry upright.
+        const upright = await resolveFont({ family: realFamily, weight: target });
+        return {
+          fontName: upright.fontName,
+          warning: `"${realFamily}" has no italic; used "${upright.fontName.style}"`,
+        };
+      }
+      if (!chosen) {
+        chosen = findStyle(["Regular"]) || styles[0];
+        warning = `Could not match a weight in "${realFamily}"; used "${chosen}"`;
+      }
+    }
+  }
+
+  const fontName = { family: realFamily, style: chosen };
+  await figma.loadFontAsync(fontName);
+  return warning ? { fontName, warning } : { fontName };
+}
+
+// lineHeight: number (px) | "AUTO" | { value, unit: "PIXELS" | "PERCENT" }
+function toLineHeight(input) {
+  if (input === "AUTO" || (input && input.unit === "AUTO")) return { unit: "AUTO" };
+  if (typeof input === "number") return { value: input, unit: "PIXELS" };
+  if (input && typeof input.value === "number") {
+    return { value: input.value, unit: input.unit === "PERCENT" ? "PERCENT" : "PIXELS" };
+  }
+  throw new Error(`Invalid lineHeight: ${JSON.stringify(input)}`);
+}
+
+// letterSpacing: number (px) | { value, unit: "PIXELS" | "PERCENT" }
+function toLetterSpacing(input) {
+  if (typeof input === "number") return { value: input, unit: "PIXELS" };
+  if (input && typeof input.value === "number") {
+    return { value: input.value, unit: input.unit === "PERCENT" ? "PERCENT" : "PIXELS" };
+  }
+  throw new Error(`Invalid letterSpacing: ${JSON.stringify(input)}`);
+}
+
+// Apply whole-node typography (fonts must already be loaded).
+function applyTypography(node, opts) {
+  const { fontSize, lineHeight, letterSpacing, textAlignHorizontal, textAlignVertical, textCase } = opts;
+  if (fontSize !== undefined && fontSize !== null) node.fontSize = parseFloat(fontSize);
+  if (lineHeight !== undefined && lineHeight !== null) node.lineHeight = toLineHeight(lineHeight);
+  if (letterSpacing !== undefined && letterSpacing !== null) node.letterSpacing = toLetterSpacing(letterSpacing);
+  if (textAlignHorizontal) node.textAlignHorizontal = textAlignHorizontal;
+  if (textAlignVertical) node.textAlignVertical = textAlignVertical;
+  if (textCase) node.textCase = textCase;
+}
+
+function describeText(node) {
+  return {
+    id: node.id,
+    name: node.name,
+    x: node.x,
+    y: node.y,
+    width: node.width,
+    height: node.height,
+    characters: node.characters,
+    fontName: node.fontName === figma.mixed ? "MIXED" : node.fontName,
+    fontSize: node.fontSize === figma.mixed ? "MIXED" : node.fontSize,
+    lineHeight: node.lineHeight === figma.mixed ? "MIXED" : node.lineHeight,
+    letterSpacing: node.letterSpacing === figma.mixed ? "MIXED" : node.letterSpacing,
+    textAlignHorizontal: node.textAlignHorizontal,
+    textAutoResize: node.textAutoResize,
+    layoutSizingHorizontal: "layoutSizingHorizontal" in node ? node.layoutSizingHorizontal : undefined,
+    layoutSizingVertical: "layoutSizingVertical" in node ? node.layoutSizingVertical : undefined,
+    parentId: node.parent ? node.parent.id : undefined,
+  };
+}
+
+// ============================================================================
+// Create commands
+// ============================================================================
+
 async function createRectangle(params) {
   const {
     x = 0,
@@ -720,24 +1056,17 @@ async function createRectangle(params) {
     parentId,
   } = params || {};
 
+  const parentNode = await resolveParent(parentId);
   const rect = figma.createRectangle();
-  rect.x = x;
-  rect.y = y;
-  rect.resize(width, height);
-  rect.name = name;
-
-  // If parentId is provided, append to that node, otherwise append to current page
-  if (parentId) {
-    const parentNode = await figma.getNodeByIdAsync(parentId);
-    if (!parentNode) {
-      throw new Error(`Parent node not found with ID: ${parentId}`);
-    }
-    if (!("appendChild" in parentNode)) {
-      throw new Error(`Parent node does not support children: ${parentId}`);
-    }
+  try {
+    rect.x = x;
+    rect.y = y;
+    rect.resize(width, height);
+    rect.name = name;
     parentNode.appendChild(rect);
-  } else {
-    figma.currentPage.appendChild(rect);
+  } catch (error) {
+    removeQuietly(rect);
+    throw error;
   }
 
   return {
@@ -770,85 +1099,54 @@ async function createFrame(params) {
     paddingLeft = 10,
     primaryAxisAlignItems = "MIN",
     counterAxisAlignItems = "MIN",
-    layoutSizingHorizontal = "FIXED",
-    layoutSizingVertical = "FIXED",
+    layoutSizingHorizontal,
+    layoutSizingVertical,
     itemSpacing = 0,
   } = params || {};
 
+  // Resolve the parent first so a bad parentId fails before anything is created.
+  const parentNode = await resolveParent(parentId);
+
+  // figma.createFrame() auto-appends to the current page; any failure below
+  // removes the node again so nothing is orphaned.
   const frame = figma.createFrame();
-  frame.x = x;
-  frame.y = y;
-  frame.resize(width, height);
-  frame.name = name;
+  let warnings = [];
+  try {
+    frame.x = x;
+    frame.y = y;
+    frame.resize(width, height);
+    frame.name = name;
 
-  // Set layout mode if provided
-  if (layoutMode !== "NONE") {
-    frame.layoutMode = layoutMode;
-    frame.layoutWrap = layoutWrap;
-
-    // Set padding values only when layoutMode is not NONE
-    frame.paddingTop = paddingTop;
-    frame.paddingRight = paddingRight;
-    frame.paddingBottom = paddingBottom;
-    frame.paddingLeft = paddingLeft;
-
-    // Set axis alignment only when layoutMode is not NONE
-    frame.primaryAxisAlignItems = primaryAxisAlignItems;
-    frame.counterAxisAlignItems = counterAxisAlignItems;
-
-    // Set layout sizing only when layoutMode is not NONE
-    frame.layoutSizingHorizontal = layoutSizingHorizontal;
-    frame.layoutSizingVertical = layoutSizingVertical;
-
-    // Set item spacing only when layoutMode is not NONE
-    frame.itemSpacing = itemSpacing;
-  }
-
-  // Set fill color if provided
-  if (fillColor) {
-    const paintStyle = {
-      type: "SOLID",
-      color: {
-        r: parseFloat(fillColor.r) || 0,
-        g: parseFloat(fillColor.g) || 0,
-        b: parseFloat(fillColor.b) || 0,
-      },
-      opacity: (fillColor.a === undefined || fillColor.a === null ? 1 : parseFloat(fillColor.a)),
-    };
-    frame.fills = [paintStyle];
-  }
-
-  // Set stroke color and weight if provided
-  if (strokeColor) {
-    const strokeStyle = {
-      type: "SOLID",
-      color: {
-        r: parseFloat(strokeColor.r) || 0,
-        g: parseFloat(strokeColor.g) || 0,
-        b: parseFloat(strokeColor.b) || 0,
-      },
-      opacity: (strokeColor.a === undefined || strokeColor.a === null ? 1 : parseFloat(strokeColor.a)),
-    };
-    frame.strokes = [strokeStyle];
-  }
-
-  // Set stroke weight if provided
-  if (strokeWeight !== undefined) {
-    frame.strokeWeight = strokeWeight;
-  }
-
-  // If parentId is provided, append to that node, otherwise append to current page
-  if (parentId) {
-    const parentNode = await figma.getNodeByIdAsync(parentId);
-    if (!parentNode) {
-      throw new Error(`Parent node not found with ID: ${parentId}`);
+    if (layoutMode !== "NONE") {
+      frame.layoutMode = layoutMode;
+      frame.layoutWrap = layoutWrap;
+      frame.paddingTop = paddingTop;
+      frame.paddingRight = paddingRight;
+      frame.paddingBottom = paddingBottom;
+      frame.paddingLeft = paddingLeft;
+      frame.primaryAxisAlignItems = primaryAxisAlignItems;
+      frame.counterAxisAlignItems = counterAxisAlignItems;
+      frame.itemSpacing = itemSpacing;
     }
-    if (!("appendChild" in parentNode)) {
-      throw new Error(`Parent node does not support children: ${parentId}`);
+
+    if (fillColor) {
+      frame.fills = [rgbaToPaint(fillColor)];
     }
+    if (strokeColor) {
+      frame.strokes = [rgbaToPaint(strokeColor)];
+    }
+    if (strokeWeight !== undefined) {
+      frame.strokeWeight = strokeWeight;
+    }
+
+    // Append BEFORE layout sizing: FILL is only valid once the frame is a
+    // child of an auto-layout parent.
     parentNode.appendChild(frame);
-  } else {
-    figma.currentPage.appendChild(frame);
+
+    warnings = await applyLayoutSizing(frame, layoutSizingHorizontal, layoutSizingVertical, false);
+  } catch (error) {
+    removeQuietly(frame);
+    throw error;
   }
 
   return {
@@ -863,7 +1161,10 @@ async function createFrame(params) {
     strokeWeight: frame.strokeWeight,
     layoutMode: frame.layoutMode,
     layoutWrap: frame.layoutWrap,
+    layoutSizingHorizontal: frame.layoutSizingHorizontal,
+    layoutSizingVertical: frame.layoutSizingVertical,
     parentId: frame.parent ? frame.parent.id : undefined,
+    warnings: warnings.length ? warnings : undefined,
   };
 }
 
@@ -874,102 +1175,177 @@ async function createText(params) {
     text = "Text",
     fontSize = 14,
     fontWeight = 400,
+    fontStyle,
     fontColor = { r: 0, g: 0, b: 0, a: 1 }, // Default to black
     name = "",
     parentId,
     fontFamily = "Inter",
+    width,
+    height,
+    textAutoResize,
+    lineHeight,
+    letterSpacing,
+    textAlignHorizontal,
+    textAlignVertical,
+    textCase,
+    layoutSizingHorizontal,
+    layoutSizingVertical,
   } = params || {};
 
-  // Map common font weights to Figma font styles
-  const getFontStyle = (weight) => {
-    switch (weight) {
-      case 100:
-        return "Thin";
-      case 200:
-        return "Extra Light";
-      case 300:
-        return "Light";
-      case 400:
-        return "Regular";
-      case 500:
-        return "Medium";
-      case 600:
-        return "Semi Bold";
-      case 700:
-        return "Bold";
-      case 800:
-        return "Extra Bold";
-      case 900:
-        return "Black";
-      default:
-        return "Regular";
-    }
-  };
+  const warnings = [];
+
+  // Resolve the font before creating anything. If the requested family/style
+  // isn't available, fall back to Inter (same weight) and report it.
+  let font;
+  try {
+    font = await resolveFont({ family: fontFamily, style: fontStyle, weight: fontWeight });
+  } catch (error) {
+    warnings.push(`${error.message}; fell back to Inter`);
+    font = await resolveFont({ family: "Inter", weight: fontWeight });
+  }
+  if (font.warning) warnings.push(font.warning);
+
+  const parentNode = await resolveParent(parentId);
 
   const textNode = figma.createText();
-  textNode.x = x;
-  textNode.y = y;
-  textNode.name = name || text;
   try {
-    // Families name styles differently ("Semi Bold" vs "SemiBold"); try both, then fall back to Inter.
-    const style = getFontStyle(fontWeight);
-    const candidates = [
-      { family: fontFamily, style },
-      { family: fontFamily, style: style.replace(" ", "") },
-      { family: "Inter", style },
-    ];
-    let loaded = null;
-    for (const f of candidates) {
-      try { await figma.loadFontAsync(f); loaded = f; break; } catch (e) {}
-    }
-    if (loaded) textNode.fontName = loaded;
-    textNode.fontSize = parseFloat(fontSize);
-  } catch (error) {
-    console.error("Error setting font size", error);
-  }
-  setCharacters(textNode, text);
+    textNode.x = x;
+    textNode.y = y;
+    textNode.name = name || text;
+    // Font is loaded by resolveFont; set it before characters/size.
+    textNode.fontName = font.fontName;
+    textNode.characters = text;
+    applyTypography(textNode, {
+      fontSize,
+      lineHeight,
+      letterSpacing,
+      textAlignHorizontal,
+      textAlignVertical,
+      textCase,
+    });
+    textNode.fills = [rgbaToPaint(fontColor, { r: 0, g: 0, b: 0, a: 1 })];
 
-  // Set text color
-  const paintStyle = {
-    type: "SOLID",
-    color: {
-      r: parseFloat(fontColor.r) || 0,
-      g: parseFloat(fontColor.g) || 0,
-      b: parseFloat(fontColor.b) || 0,
-    },
-    opacity: (fontColor.a === undefined || fontColor.a === null ? 1 : parseFloat(fontColor.a)),
-  };
-  textNode.fills = [paintStyle];
-
-  // If parentId is provided, append to that node, otherwise append to current page
-  if (parentId) {
-    const parentNode = await figma.getNodeByIdAsync(parentId);
-    if (!parentNode) {
-      throw new Error(`Parent node not found with ID: ${parentId}`);
-    }
-    if (!("appendChild" in parentNode)) {
-      throw new Error(`Parent node does not support children: ${parentId}`);
-    }
     parentNode.appendChild(textNode);
-  } else {
-    figma.currentPage.appendChild(textNode);
+
+    // Sizing. A fixed width with no explicit mode means "wrap and grow
+    // downwards" (HEIGHT), which is what a paragraph needs.
+    const mode = textAutoResize || (width !== undefined ? "HEIGHT" : undefined);
+    if (width !== undefined || height !== undefined) {
+      textNode.resize(
+        width !== undefined ? width : textNode.width,
+        height !== undefined ? height : textNode.height
+      );
+    }
+    if (mode) textNode.textAutoResize = mode;
+
+    const sizingWarnings = await applyLayoutSizing(
+      textNode,
+      layoutSizingHorizontal,
+      layoutSizingVertical,
+      false
+    );
+    warnings.push(...sizingWarnings);
+  } catch (error) {
+    removeQuietly(textNode);
+    throw error;
   }
 
-  return {
-    id: textNode.id,
-    name: textNode.name,
-    x: textNode.x,
-    y: textNode.y,
-    width: textNode.width,
-    height: textNode.height,
-    characters: textNode.characters,
-    fontSize: textNode.fontSize,
+  return Object.assign(describeText(textNode), {
     fontWeight: fontWeight,
     fontColor: fontColor,
-    fontName: textNode.fontName,
     fills: textNode.fills,
-    parentId: textNode.parent ? textNode.parent.id : undefined,
-  };
+    warnings: warnings.length ? warnings : undefined,
+  });
+}
+
+// Change typography on an existing text node. Font family/style changes are
+// applied per styled segment, so a mixed node keeps its relative weights.
+async function setTextStyle(params) {
+  const {
+    nodeId,
+    fontFamily,
+    fontStyle,
+    fontWeight,
+    fontSize,
+    lineHeight,
+    letterSpacing,
+    textAlignHorizontal,
+    textAlignVertical,
+    textCase,
+  } = params || {};
+
+  const node = await requireNode(nodeId);
+  if (node.type !== "TEXT") {
+    throw new Error(`Node is not a text node: ${nodeId} (type ${node.type})`);
+  }
+
+  // Old fonts must be loaded before any mutation of the node.
+  await loadNodeFonts(node);
+
+  const warnings = [];
+  if (fontFamily || fontStyle || (fontWeight !== undefined && fontWeight !== null)) {
+    const len = node.characters.length;
+    const segments = len
+      ? node.getStyledTextSegments(["fontName"])
+      : [{ start: 0, end: 0, fontName: node.fontName }];
+
+    // Resolve (and load) every target font first, so a bad family/style throws
+    // before the node is touched.
+    const plan = [];
+    for (const seg of segments) {
+      const resolved = await resolveFont({
+        family: fontFamily || seg.fontName.family,
+        style: fontStyle,
+        weight: fontWeight,
+        // With no explicit style/weight, keep each segment's current style.
+        preferStyle:
+          fontStyle || (fontWeight !== undefined && fontWeight !== null)
+            ? undefined
+            : seg.fontName.style,
+      });
+      if (resolved.warning && !warnings.includes(resolved.warning)) warnings.push(resolved.warning);
+      plan.push({ seg, fontName: resolved.fontName });
+    }
+    for (const { seg, fontName } of plan) {
+      if (len) node.setRangeFontName(seg.start, seg.end, fontName);
+      else node.fontName = fontName;
+    }
+  }
+
+  applyTypography(node, {
+    fontSize,
+    lineHeight,
+    letterSpacing,
+    textAlignHorizontal,
+    textAlignVertical,
+    textCase,
+  });
+
+  return Object.assign(describeText(node), {
+    warnings: warnings.length ? warnings : undefined,
+  });
+}
+
+async function setTextAutoResize(params) {
+  const { nodeId, textAutoResize, width, height } = params || {};
+  const node = await requireNode(nodeId);
+  if (node.type !== "TEXT") {
+    throw new Error(`Node is not a text node: ${nodeId} (type ${node.type})`);
+  }
+  const valid = ["NONE", "WIDTH_AND_HEIGHT", "HEIGHT", "TRUNCATE"];
+  if (!valid.includes(textAutoResize)) {
+    throw new Error(`Invalid textAutoResize "${textAutoResize}". Must be one of: ${valid.join(", ")}`);
+  }
+
+  await loadNodeFonts(node);
+  if (width !== undefined || height !== undefined) {
+    node.resize(
+      width !== undefined ? width : node.width,
+      height !== undefined ? height : node.height
+    );
+  }
+  node.textAutoResize = textAutoResize;
+  return describeText(node);
 }
 
 async function setFillColor(params) {
@@ -1526,17 +1902,18 @@ async function createComponent(params) {
       throw new Error(`Cannot convert node to component: ${error.message}`);
     }
   } else {
+    // Resolve the parent before creating, so a bad parentId leaves no orphan.
+    const parent = await resolveParent(parentId);
     component = figma.createComponent();
-    if (parentId) {
-      const parent = await requireNode(parentId, "Parent node");
-      if (!("appendChild" in parent)) {
-        throw new Error(`Parent node does not support children: ${parentId}`);
-      }
+    try {
       parent.appendChild(component);
+      component.x = x;
+      component.y = y;
+      component.resize(width, height);
+    } catch (error) {
+      removeQuietly(component);
+      throw error;
     }
-    component.x = x;
-    component.y = y;
-    component.resize(width, height);
   }
   if (name) component.name = name;
 
@@ -2009,6 +2386,11 @@ async function resizeNode(params) {
     throw new Error(`Node does not support resizing: ${nodeId}`);
   }
 
+  if (node.type === "TEXT") {
+    // resize() on a text node requires its fonts to be loaded.
+    await loadNodeFonts(node);
+  }
+
   node.resize(width, height);
 
   return {
@@ -2016,6 +2398,7 @@ async function resizeNode(params) {
     name: node.name,
     width: node.width,
     height: node.height,
+    textAutoResize: node.type === "TEXT" ? node.textAutoResize : undefined,
   };
 }
 
@@ -2185,19 +2568,17 @@ async function createComponentInstance(params) {
       component = await figma.importComponentByKeyAsync(componentKey);
     }
 
+    // Resolve the parent before creating the instance so a bad parentId
+    // fails cleanly instead of leaving the instance on the current page.
+    const parent = await resolveParent(parentId);
     const instance = component.createInstance();
-    instance.x = x;
-    instance.y = y;
-
-    if (parentId) {
-      const parent = await figma.getNodeByIdAsync(parentId);
-      if (parent && "appendChild" in parent) {
-        parent.appendChild(instance);
-      } else {
-        figma.currentPage.appendChild(instance);
-      }
-    } else {
-      figma.currentPage.appendChild(instance);
+    try {
+      instance.x = x;
+      instance.y = y;
+      parent.appendChild(instance);
+    } catch (error) {
+      removeQuietly(instance);
+      throw error;
     }
 
     const mainComponent = await instance.getMainComponentAsync();
@@ -4470,87 +4851,26 @@ async function setAxisAlign(params) {
 async function setLayoutSizing(params) {
   const { nodeId, layoutSizingHorizontal, layoutSizingVertical } = params || {};
 
-  // Get the target node
   const node = await figma.getNodeByIdAsync(nodeId);
   if (!node) {
     throw new Error(`Node with ID ${nodeId} not found`);
   }
 
-  // Check if node is a frame or component that supports layout sizing
-  if (
-    node.type !== "FRAME" &&
-    node.type !== "COMPONENT" &&
-    node.type !== "COMPONENT_SET" &&
-    node.type !== "INSTANCE"
-  ) {
-    throw new Error(`Node type ${node.type} does not support layout sizing`);
-  }
-
-  // Check if the node has auto-layout enabled
-  if (node.layoutMode === "NONE") {
-    throw new Error(
-      "Layout sizing can only be set on auto-layout frames (layoutMode must not be NONE)"
-    );
-  }
-
-  // Validate and set layoutSizingHorizontal if provided
-  if (layoutSizingHorizontal !== undefined) {
-    if (!["FIXED", "HUG", "FILL"].includes(layoutSizingHorizontal)) {
-      throw new Error(
-        "Invalid layoutSizingHorizontal value. Must be one of: FIXED, HUG, FILL"
-      );
-    }
-    // HUG is only valid on auto-layout frames and text nodes
-    if (
-      layoutSizingHorizontal === "HUG" &&
-      !["FRAME", "TEXT"].includes(node.type)
-    ) {
-      throw new Error(
-        "HUG sizing is only valid on auto-layout frames and text nodes"
-      );
-    }
-    // FILL is only valid on auto-layout children
-    if (
-      layoutSizingHorizontal === "FILL" &&
-      (!node.parent || node.parent.layoutMode === "NONE")
-    ) {
-      throw new Error("FILL sizing is only valid on auto-layout children");
-    }
-    node.layoutSizingHorizontal = layoutSizingHorizontal;
-  }
-
-  // Validate and set layoutSizingVertical if provided
-  if (layoutSizingVertical !== undefined) {
-    if (!["FIXED", "HUG", "FILL"].includes(layoutSizingVertical)) {
-      throw new Error(
-        "Invalid layoutSizingVertical value. Must be one of: FIXED, HUG, FILL"
-      );
-    }
-    // HUG is only valid on auto-layout frames and text nodes
-    if (
-      layoutSizingVertical === "HUG" &&
-      !["FRAME", "TEXT"].includes(node.type)
-    ) {
-      throw new Error(
-        "HUG sizing is only valid on auto-layout frames and text nodes"
-      );
-    }
-    // FILL is only valid on auto-layout children
-    if (
-      layoutSizingVertical === "FILL" &&
-      (!node.parent || node.parent.layoutMode === "NONE")
-    ) {
-      throw new Error("FILL sizing is only valid on auto-layout children");
-    }
-    node.layoutSizingVertical = layoutSizingVertical;
-  }
+  // Works for auto-layout frames (HUG/FIXED/FILL), any child of an auto-layout
+  // frame (FIXED/FILL) and text nodes (HUG maps to textAutoResize; FILL needs
+  // an auto-layout parent). Invalid combinations throw.
+  await applyLayoutSizing(node, layoutSizingHorizontal, layoutSizingVertical, true);
 
   return {
     id: node.id,
     name: node.name,
-    layoutSizingHorizontal: node.layoutSizingHorizontal,
-    layoutSizingVertical: node.layoutSizingVertical,
-    layoutMode: node.layoutMode,
+    type: node.type,
+    layoutSizingHorizontal: "layoutSizingHorizontal" in node ? node.layoutSizingHorizontal : undefined,
+    layoutSizingVertical: "layoutSizingVertical" in node ? node.layoutSizingVertical : undefined,
+    layoutMode: "layoutMode" in node ? node.layoutMode : undefined,
+    textAutoResize: node.type === "TEXT" ? node.textAutoResize : undefined,
+    width: node.width,
+    height: node.height,
   };
 }
 

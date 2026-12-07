@@ -450,8 +450,8 @@ server.tool(
       .optional()
       .describe("Primary axis alignment for auto-layout frame. Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
     counterAxisAlignItems: z.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment for auto-layout frame"),
-    layoutSizingHorizontal: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode for auto-layout frame"),
-    layoutSizingVertical: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode for auto-layout frame"),
+    layoutSizingHorizontal: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing, applied after the frame is appended to its parent. FILL needs a parent with auto-layout; HUG needs this frame's own layoutMode to be HORIZONTAL/VERTICAL. Invalid values are skipped with a warning"),
+    layoutSizingVertical: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing, applied after the frame is appended to its parent. FILL needs a parent with auto-layout; HUG needs this frame's own layoutMode to be HORIZONTAL/VERTICAL. Invalid values are skipped with a warning"),
     itemSpacing: z
       .number()
       .optional()
@@ -502,12 +502,12 @@ server.tool(
         layoutSizingVertical,
         itemSpacing
       });
-      const typedResult = result as { name: string; id: string };
+      const typedResult = result as { name: string; id: string; warnings?: string[] };
       return {
         content: [
           {
             type: "text",
-            text: `Created frame "${typedResult.name}" with ID: ${typedResult.id}. Use the ID as the parentId to appendChild inside this frame.`,
+            text: `Created frame "${typedResult.name}" with ID: ${typedResult.id}. Use the ID as the parentId to appendChild inside this frame.${formatWarnings(typedResult.warnings)}`,
           },
         ],
       };
@@ -525,19 +525,77 @@ server.tool(
   }
 );
 
+// Shared text schemas
+const lineHeightSchema = z
+  .union([
+    z.number().describe("Line height in pixels"),
+    z.literal("AUTO"),
+    z.object({ value: z.number(), unit: z.enum(["PIXELS", "PERCENT"]) }),
+  ])
+  .describe("Line height: a number (px), \"AUTO\", or { value, unit: \"PIXELS\" | \"PERCENT\" } (e.g. { value: 150, unit: \"PERCENT\" })");
+
+const letterSpacingSchema = z
+  .union([
+    z.number().describe("Letter spacing in pixels"),
+    z.object({ value: z.number(), unit: z.enum(["PIXELS", "PERCENT"]) }),
+  ])
+  .describe("Letter spacing: a number (px) or { value, unit: \"PIXELS\" | \"PERCENT\" } (e.g. { value: 12, unit: \"PERCENT\" } for wide tracking)");
+
+const textAutoResizeSchema = z
+  .enum(["NONE", "WIDTH_AND_HEIGHT", "HEIGHT", "TRUNCATE"])
+  .describe("WIDTH_AND_HEIGHT: single line, box hugs the text. HEIGHT: fixed width, wraps and grows downward (paragraphs). NONE: fixed box, may clip. TRUNCATE: fixed box with ellipsis");
+
+const typographyShape = {
+  fontFamily: z
+    .string()
+    .optional()
+    .describe("Font family as named in Figma, e.g. 'Inter', 'Cormorant Garamond', 'Playfair Display'. Must be available in Figma (Google Fonts are)"),
+  fontStyle: z
+    .string()
+    .optional()
+    .describe("Exact style name, e.g. 'Light', 'Medium Italic', 'SemiBold'. Matched ignoring case and spaces. Overrides fontWeight. Use this for families whose style names don't follow the usual weight names"),
+  fontWeight: z
+    .number()
+    .optional()
+    .describe("CSS weight 100-900, mapped to the family's style names; the nearest available weight is used if the exact one is missing"),
+  fontSize: z.number().positive().optional().describe("Font size in px"),
+  lineHeight: lineHeightSchema.optional(),
+  letterSpacing: letterSpacingSchema.optional(),
+  textAlignHorizontal: z.enum(["LEFT", "CENTER", "RIGHT", "JUSTIFIED"]).optional().describe("Horizontal text alignment"),
+  textAlignVertical: z.enum(["TOP", "CENTER", "BOTTOM"]).optional().describe("Vertical text alignment within the text box"),
+  textCase: z.enum(["ORIGINAL", "UPPER", "LOWER", "TITLE"]).optional().describe("Text case transform"),
+};
+
+function formatWarnings(warnings?: string[]): string {
+  return warnings && warnings.length ? `\nWarnings:\n- ${warnings.join("\n- ")}` : "";
+}
+
+function describeTextResult(r: any): string {
+  const font = r.fontName && typeof r.fontName === "object" ? `${r.fontName.family} ${r.fontName.style}` : String(r.fontName);
+  const w = typeof r.width === "number" ? Math.round(r.width) : r.width;
+  const h = typeof r.height === "number" ? Math.round(r.height) : r.height;
+  return `font ${font} ${r.fontSize}px, size ${w}x${h}, textAutoResize ${r.textAutoResize}` +
+    (r.layoutSizingHorizontal ? `, sizing ${r.layoutSizingHorizontal}/${r.layoutSizingVertical}` : "");
+}
+
 // Create Text Tool
 server.tool(
   "create_text",
-  "Create a new text element in Figma",
+  "Create a new text element in Figma. For a wrapping paragraph pass a width (textAutoResize then defaults to HEIGHT, so the box grows with the copy instead of clipping), or pass layoutSizingHorizontal: FILL inside an auto-layout parent.",
   {
     x: z.number().describe("X position"),
     y: z.number().describe("Y position"),
     text: z.string().describe("Text content"),
-    fontSize: z.number().optional().describe("Font size (default: 14)"),
+    ...typographyShape,
+    fontSize: z.number().positive().optional().describe("Font size (default: 14)"),
     fontWeight: z
       .number()
       .optional()
-      .describe("Font weight (e.g., 400 for Regular, 700 for Bold)"),
+      .describe("Font weight (e.g., 400 for Regular, 700 for Bold); nearest available weight is used. Ignored if fontStyle is set"),
+    fontFamily: z
+      .string()
+      .optional()
+      .describe("Font family (default: Inter), e.g. 'Cormorant Garamond', 'Playfair Display', 'Geist'. Falls back to Inter with a warning if unavailable"),
     fontColor: z
       .object({
         r: z.number().min(0).max(1).describe("Red component (0-1)"),
@@ -555,35 +613,46 @@ server.tool(
     name: z
       .string()
       .optional()
-      .describe("Semantic layer name for the text node"),
+      .describe("Semantic layer name for the text node (default: the text content)"),
     parentId: z
       .string()
       .optional()
       .describe("Optional parent node ID to append the text to"),
-    fontFamily: z
-      .string()
+    width: z
+      .number()
+      .positive()
       .optional()
-      .describe("Font family (default: Inter), e.g. 'Geist', 'Bricolage Grotesque', 'Geist Mono'"),
+      .describe("Fixed width of the text box. With no textAutoResize this wraps the text (textAutoResize HEIGHT)"),
+    height: z
+      .number()
+      .positive()
+      .optional()
+      .describe("Fixed height; only meaningful with textAutoResize NONE or TRUNCATE"),
+    textAutoResize: textAutoResizeSchema.optional(),
+    layoutSizingHorizontal: z
+      .enum(["FIXED", "HUG", "FILL"])
+      .optional()
+      .describe("Applied after appending. FILL needs an auto-layout parent (paragraph spans the parent's width and wraps). HUG = auto width"),
+    layoutSizingVertical: z
+      .enum(["FIXED", "HUG", "FILL"])
+      .optional()
+      .describe("Applied after appending. HUG = height grows with content. FILL needs an auto-layout parent"),
   },
-  async ({ x, y, text, fontSize, fontWeight, fontColor, name, parentId, fontFamily }: any) => {
+  async (params: any) => {
     try {
       const result = await sendCommandToFigma("create_text", {
-        x,
-        y,
-        text,
-        fontSize: fontSize || 14,
-        fontWeight: fontWeight || 400,
-        fontColor: fontColor || { r: 0, g: 0, b: 0, a: 1 },
-        name: name || "Text",
-        parentId,
-        fontFamily: fontFamily || "Inter",
+        ...params,
+        fontSize: params.fontSize || 14,
+        fontWeight: params.fontWeight || 400,
+        fontColor: params.fontColor || { r: 0, g: 0, b: 0, a: 1 },
+        fontFamily: params.fontFamily || "Inter",
       });
-      const typedResult = result as { name: string; id: string };
+      const typedResult = result as any;
       return {
         content: [
           {
             type: "text",
-            text: `Created text "${typedResult.name}" with ID: ${typedResult.id}`,
+            text: `Created text "${typedResult.name}" with ID: ${typedResult.id} (${describeTextResult(typedResult)})${formatWarnings(typedResult.warnings)}`,
           },
         ],
       };
@@ -599,6 +668,42 @@ server.tool(
       };
     }
   }
+);
+
+// Set Text Style Tool
+server.tool(
+  "set_text_style",
+  "Change typography on an existing text node: font family/style/weight, size, line height, letter spacing, alignment, case. Old and new fonts are loaded automatically. Changing only fontFamily keeps each run's current style (or its nearest weight) in the new family. Fails without changing anything if the family or explicit style is unavailable, listing the styles that exist.",
+  {
+    nodeId: z.string().describe("The ID of the text node"),
+    ...typographyShape,
+  },
+  async (params: any) =>
+    relayToFigma(
+      "set_text_style",
+      params,
+      "setting text style",
+      (r) => `Updated text "${r.name}" (${describeTextResult(r)})${formatWarnings(r.warnings)}`
+    )
+);
+
+// Set Text Auto Resize Tool
+server.tool(
+  "set_text_auto_resize",
+  "Set how a text box sizes itself. Use HEIGHT with a width for paragraphs that wrap and grow (fixes clipped text), WIDTH_AND_HEIGHT for single-line labels.",
+  {
+    nodeId: z.string().describe("The ID of the text node"),
+    textAutoResize: textAutoResizeSchema,
+    width: z.number().positive().optional().describe("Optionally set the box width first (e.g. the column width for HEIGHT)"),
+    height: z.number().positive().optional().describe("Optionally set the box height first (NONE/TRUNCATE only)"),
+  },
+  async (params: any) =>
+    relayToFigma(
+      "set_text_auto_resize",
+      params,
+      "setting text auto-resize",
+      (r) => `Updated text "${r.name}" (${describeTextResult(r)})`
+    )
 );
 
 // Set Fill Color Tool
@@ -757,7 +862,7 @@ server.tool(
 // Resize Node Tool
 server.tool(
   "resize_node",
-  "Resize a node in Figma",
+  "Resize a node in Figma. For text nodes this fixes both dimensions; use set_text_auto_resize (HEIGHT) or create_text width instead so wrapped copy is never clipped",
   {
     nodeId: z.string().describe("The ID of the node to resize"),
     width: z.number().positive().describe("New width"),
@@ -2251,17 +2356,17 @@ server.tool(
 // Set Layout Sizing Tool
 server.tool(
   "set_layout_sizing",
-  "Set horizontal and vertical sizing modes for an auto-layout frame in Figma",
+  "Set horizontal and vertical sizing modes. Works on auto-layout frames/components/instances (HUG/FIXED/FILL), on any child of an auto-layout frame (FIXED/FILL), and on text nodes (HUG maps to textAutoResize: horizontal HUG = WIDTH_AND_HEIGHT, vertical HUG = HEIGHT; FILL needs an auto-layout parent)",
   {
-    nodeId: z.string().describe("The ID of the frame to modify"),
+    nodeId: z.string().describe("The ID of the node to modify"),
     layoutSizingHorizontal: z
       .enum(["FIXED", "HUG", "FILL"])
       .optional()
-      .describe("Horizontal sizing mode (HUG for frames/text only, FILL for auto-layout children only)"),
+      .describe("Horizontal sizing mode (HUG: auto-layout frames and text; FILL: children of auto-layout frames)"),
     layoutSizingVertical: z
       .enum(["FIXED", "HUG", "FILL"])
       .optional()
-      .describe("Vertical sizing mode (HUG for frames/text only, FILL for auto-layout children only)")
+      .describe("Vertical sizing mode (HUG: auto-layout frames and text; FILL: children of auto-layout frames)")
   },
   async ({ nodeId, layoutSizingHorizontal, layoutSizingVertical }: any) => {
     try {
@@ -2270,7 +2375,7 @@ server.tool(
         layoutSizingHorizontal,
         layoutSizingVertical
       });
-      const typedResult = result as { name: string };
+      const typedResult = result as { name: string; type?: string; textAutoResize?: string };
 
       // Create a message about which sizing modes were set
       const sizingMessages = [];
@@ -2285,7 +2390,7 @@ server.tool(
         content: [
           {
             type: "text",
-            text: `Set ${sizingText} for frame "${typedResult.name}"`,
+            text: `Set ${sizingText} for ${String(typedResult.type || "node").toLowerCase()} "${typedResult.name}"${typedResult.textAutoResize ? ` (textAutoResize ${typedResult.textAutoResize})` : ""}`,
           },
         ],
       };
@@ -2653,6 +2758,8 @@ type FigmaCommand =
   | "set_padding"
   | "set_axis_align"
   | "set_layout_sizing"
+  | "set_text_style"
+  | "set_text_auto_resize"
   | "set_item_spacing"
   | "get_reactions"
   | "set_default_connector"
@@ -2713,6 +2820,13 @@ type CommandParams = {
     fontColor?: { r: number; g: number; b: number; a?: number };
     name?: string;
     parentId?: string;
+    fontFamily?: string;
+    fontStyle?: string;
+    width?: number;
+    height?: number;
+    textAutoResize?: "NONE" | "WIDTH_AND_HEIGHT" | "HEIGHT" | "TRUNCATE";
+    layoutSizingHorizontal?: "FIXED" | "HUG" | "FILL";
+    layoutSizingVertical?: "FIXED" | "HUG" | "FILL";
   };
   set_fill_color: {
     nodeId: string;
